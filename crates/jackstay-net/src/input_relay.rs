@@ -154,7 +154,8 @@ impl InputRelay {
         if message.header.flags & flags::INPUT_OPEN != 0 {
             let mut pending = self.pending.lock().expect("relay pending poisoned");
             // A second open for a live id is the peer's mistake; closing it
-            // would also close the stream already using the id, so drop it.
+            // would also close the stream already using the id, so drop it;
+            // and its body bytes are deliberately discarded with it.
             if pending.contains_key(&id) || self.is_open(id) {
                 return;
             }

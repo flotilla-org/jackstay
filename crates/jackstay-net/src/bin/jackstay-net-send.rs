@@ -123,15 +123,10 @@ mod unix {
 
     pub fn main() -> Result<(), String> {
         let (source, mode, config) = parse()?;
-        // Without SA_RESTART, so an interrupt also ends a blocked accept.
-        // SAFETY: the handler only stores to an atomic; the struct is zeroed
-        // and then filled as sigaction(2) expects.
+        // SAFETY: the handler only stores to an atomic.
         unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(libc::SIGINT, &raw const action, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
+            libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         match mode {
@@ -141,12 +136,8 @@ mod unix {
             }
             Mode::Listen(address) => {
                 let listener = LinkListener::bind(&address).map_err(|e| e.to_string())?;
-                while !INTERRUPTED.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((control, media)) => run_once(&source, control, media, &config),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e.to_string()),
-                    }
+                while let Some((control, media)) = listener.accept(&INTERRUPTED).map_err(|e| e.to_string())? {
+                    run_once(&source, control, media, &config);
                 }
             }
         }

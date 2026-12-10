@@ -8,6 +8,8 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 pub trait LinkStream: Read + Write + Send + Sized + 'static {
@@ -125,28 +127,52 @@ impl LinkListener {
                 }
                 let listener = UnixListener::bind(path)?;
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                listener.set_nonblocking(true)?;
                 Ok(Self::Unix(listener, path.clone()))
             }
-            Address::Tcp(addr) => Ok(Self::Tcp(TcpListener::bind(addr)?)),
-        }
-    }
-
-    fn accept_one(&self) -> io::Result<Socket> {
-        match self {
-            Self::Unix(l, _) => Ok(Socket::Unix(l.accept()?.0)),
-            Self::Tcp(l) => {
-                let s = l.accept()?.0;
-                s.set_nodelay(true)?;
-                Ok(Socket::Tcp(s))
+            Address::Tcp(addr) => {
+                let listener = TcpListener::bind(addr)?;
+                listener.set_nonblocking(true)?;
+                Ok(Self::Tcp(listener))
             }
         }
     }
 
-    /// Accepts one link: `(control, media)`.
-    pub fn accept(&self) -> io::Result<(Socket, Socket)> {
-        let control = self.accept_one()?;
-        let media = self.accept_one()?;
-        Ok((control, media))
+    /// The next connection, or `None` once `stop` is set. The listener is
+    /// polled rather than blocked on, so a signal handler that sets `stop`
+    /// ends the wait (std retries an accept interrupted by a signal).
+    fn accept_one(&self, stop: &AtomicBool) -> io::Result<Option<Socket>> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let accepted = match self {
+                Self::Unix(l, _) => l.accept().map(|(s, _)| Socket::Unix(s)),
+                Self::Tcp(l) => l.accept().map(|(s, _)| Socket::Tcp(s)),
+            };
+            match accepted {
+                Ok(socket) => {
+                    // Accepted sockets can inherit the listener's O_NONBLOCK.
+                    match &socket {
+                        Socket::Unix(s) => s.set_nonblocking(false)?,
+                        Socket::Tcp(s) => {
+                            s.set_nonblocking(false)?;
+                            s.set_nodelay(true)?;
+                        }
+                    }
+                    return Ok(Some(socket));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Accepts one link, `(control, media)`, or `None` once `stop` is set.
+    pub fn accept(&self, stop: &AtomicBool) -> io::Result<Option<(Socket, Socket)>> {
+        let Some(control) = self.accept_one(stop)? else { return Ok(None) };
+        let Some(media) = self.accept_one(stop)? else { return Ok(None) };
+        Ok(Some((control, media)))
     }
 }
 
@@ -189,7 +215,7 @@ mod tests {
                 LinkListener::Tcp(l) => Address::Tcp(l.local_addr().unwrap().to_string()),
                 LinkListener::Unix(..) => address,
             };
-            let far = std::thread::spawn(move || listener.accept().unwrap());
+            let far = std::thread::spawn(move || listener.accept(&AtomicBool::new(false)).unwrap().unwrap());
             let (mut control, mut media) = connect(&address).unwrap();
             let (mut far_control, mut far_media) = far.join().unwrap();
             control.write_all(b"c").unwrap();
@@ -201,6 +227,8 @@ mod tests {
             assert_eq!(&buf, b"m");
         }
         assert!(!dir.join("l").exists(), "the listener unlinks its socket");
+        let listener = LinkListener::bind(&Address::Unix(dir.join("s"))).unwrap();
+        assert!(listener.accept(&AtomicBool::new(true)).unwrap().is_none(), "stop ends the wait");
         assert!("ws://x".parse::<Address>().is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

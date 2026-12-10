@@ -178,6 +178,10 @@ impl EncoderConfig {
         if self.bitrate_kbps == 0 {
             return Err(Vp9Error::Config("bitrate must be positive"));
         }
+        // libvpx reads 0 as a keyframe every frame.
+        if self.keyframe_interval == 0 {
+            return Err(Vp9Error::Config("keyframe interval must be positive"));
+        }
         if self.max_quantizer > 63 || self.min_quantizer > self.max_quantizer {
             return Err(Vp9Error::Config("quantizers must satisfy min <= max <= 63"));
         }
@@ -296,8 +300,9 @@ impl Encoder {
         let subsampled = raw_planes.chroma_shift_x == 1;
         let chroma_rows = if subsampled { height.div_ceil(2) } else { height };
         let strides = raw_planes.strides.map(|s| s as usize);
-        // SAFETY: vpx_img_alloc made each plane at least stride * rows bytes,
-        // and nothing else touches the image until the encode call below.
+        // SAFETY: vpx_img_alloc made each plane at least stride * rows bytes:
+        // every row, the last included, spans a full stride. Nothing else
+        // touches the image until the encode call below.
         let mut planes = unsafe {
             PlanesMut {
                 y: std::slice::from_raw_parts_mut(raw_planes.planes[0], strides[0] * height),
@@ -403,7 +408,8 @@ impl Decoder {
             let chroma_rows = if subsampled { height.div_ceil(2) } else { height };
             let strides = frame.strides.map(|s| s as usize);
             // SAFETY: the decoder's image planes hold stride * rows bytes each
-            // and stay valid until the next decode.
+            // (libvpx allocates every row, the last included, at a full
+            // stride) and stay valid until the next decode.
             let planes = unsafe {
                 Planes {
                     y: std::slice::from_raw_parts(frame.planes[0], strides[0] * height),
@@ -525,6 +531,18 @@ mod tests {
         }));
         assert!(bad(EncoderConfig {
             max_quantizer: 64,
+            ..EncoderConfig::default()
+        }));
+        assert!(bad(EncoderConfig {
+            keyframe_interval: 0,
+            ..EncoderConfig::default()
+        }));
+        assert!(bad(EncoderConfig {
+            speed: -10,
+            ..EncoderConfig::default()
+        }));
+        assert!(!bad(EncoderConfig {
+            speed: -3,
             ..EncoderConfig::default()
         }));
     }

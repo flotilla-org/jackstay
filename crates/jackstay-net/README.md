@@ -34,6 +34,12 @@ With the `vp9` feature (off by default; it needs libvpx and pkg-config):
 A link is two connections to one address (`unix:<path>` or
 `tcp:<host>:<port>`): control first, then media.
 
+The link is not encrypted, and its token is a shared secret, not transport
+authentication. For anything beyond the local machine, run it through a
+tunnel (an SSH-forwarded Unix socket, or WireGuard) rather than plain TCP on
+an open network. Listening on TCP beyond loopback needs a token
+(`--token` or `JACKSTAY_NET_TOKEN`).
+
 The receiver comes in a later step of
 [#140](https://github.com/flotilla-org/jackstay/issues/140). Porthole keeps its
 macOS bridge (VideoToolbox HEVC, launchd/XPC) on top of this crate.

@@ -97,7 +97,10 @@ mod unix {
                 }
                 "--offer-444" => config.encoder.offer_444 = true,
                 "--bitrate-kbps" => config.encoder.bitrate_kbps = number(args.next(), "--bitrate-kbps")?,
-                "--speed" => config.encoder.speed = number(args.next(), "--speed")? as i32,
+                "--speed" => {
+                    let v = args.next().ok_or("--speed needs a number")?;
+                    config.encoder.speed = v.parse().map_err(|_| format!("--speed: {v:?} is not a number"))?;
+                }
                 "--keyframe-interval" => config.encoder.keyframe_interval = number(args.next(), "--keyframe-interval")?,
                 // An empty error asks main for the usage on stdout.
                 "-h" | "--help" => return Err(String::new()),

@@ -32,7 +32,7 @@ pub fn start_with(name: &str, synthetic: Synthetic) -> (Source, Endpoint) {
         Some((_, w, h)) => (synthetic.width.max(w), synthetic.height.max(h)),
         None => (synthetic.width, synthetic.height),
     };
-    let endpoint = Endpoint::new(Scope::User, &format!("jsn-{name}-{}", std::process::id()), Transport::LocalStream).unwrap();
+    let endpoint = endpoint(name);
     let source = Builder::new(
         endpoint.clone(),
         ArenaConfig {
@@ -50,6 +50,17 @@ pub fn start_with(name: &str, synthetic: Synthetic) -> (Source, Endpoint) {
     .start()
     .unwrap();
     (source, endpoint)
+}
+
+/// A Jackstay endpoint for this user, unique to this process and `name`.
+pub fn endpoint(name: &str) -> Endpoint {
+    Endpoint::new(Scope::User, &format!("jsn-{name}-{}", std::process::id()), Transport::LocalStream).unwrap()
+}
+
+/// A socket pair as two link sockets.
+pub fn link_pair() -> (jackstay_net::link::Socket, jackstay_net::link::Socket) {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    (jackstay_net::link::Socket::Unix(a), jackstay_net::link::Socket::Unix(b))
 }
 
 /// Colour bars with a white block whose column follows the sequence.

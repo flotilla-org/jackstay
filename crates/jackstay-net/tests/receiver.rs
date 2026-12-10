@@ -6,8 +6,6 @@
 
 use std::{
     io::Write,
-    os::unix::net::UnixStream,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +18,7 @@ use std::{
 use jackstay::{acquisition::arena::FrameDescriptor, model::PixelFormat};
 use jackstay_graph::{Chroma, ChromaPolicy, Codec};
 use jackstay_net::{
+    link::{self, Socket},
     receiver::{self, ReceiverConfig, ReceiverReport},
     vp9::{self, Encoder, EncoderConfig},
     wire::{self, CodecConfig, FrameBody, Hello, Kind, Message, Op, Rect, Role, flags},
@@ -84,25 +83,23 @@ fn config() -> Message {
 
 /// A receiver on socket pairs, with the far ends played by the test.
 struct Harness {
-    dir: PathBuf,
-    far_media: UnixStream,
+    published: jackstay::local::Endpoint,
+    far_media: Socket,
     requests: mpsc::Receiver<()>,
-    receiver: JoinHandle<Result<ReceiverReport, receiver::ReceiverError>>,
+    receiver: JoinHandle<Result<ReceiverReport, link::Error>>,
     control_reader: JoinHandle<()>,
     stop: Arc<AtomicBool>,
 }
 
 impl Harness {
     fn start(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("jsn-recv-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (media, far_media) = UnixStream::pair().unwrap();
-        let (control, mut far_control) = UnixStream::pair().unwrap();
+        let published = support::endpoint(&format!("recv-{name}"));
+        let (media, far_media) = support::link_pair();
+        let (control, mut far_control) = support::link_pair();
         let stop = Arc::new(AtomicBool::new(false));
         let receiver = {
             let stop = stop.clone();
-            let config = ReceiverConfig::new(dir.join("r.sock"));
+            let config = ReceiverConfig::new(published.clone());
             std::thread::spawn(move || receiver::run(media, control, config, stop, Box::new(|_| {})))
         };
 
@@ -132,7 +129,7 @@ impl Harness {
             }
         });
         Self {
-            dir,
+            published,
             far_media,
             requests,
             receiver,
@@ -154,13 +151,12 @@ impl Harness {
     }
 
     /// Closes the media link and returns the run's result.
-    fn finish(self) -> Result<ReceiverReport, receiver::ReceiverError> {
+    fn finish(self) -> Result<ReceiverReport, link::Error> {
         drop(self.far_media);
         let result = self.receiver.join().unwrap();
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.control_reader.join();
-        assert!(!self.dir.join("r.sock").exists());
-        let _ = std::fs::remove_dir_all(&self.dir);
+        assert!(jackstay::local::connect(&self.published).is_err(), "the source is withdrawn");
         result
     }
 }
@@ -170,7 +166,7 @@ fn encoder() -> impl FnMut(u64, bool) -> Message {
     move |seq: u64, key: bool| {
         let px = pattern(W, H, seq);
         let p = encoder
-            .encode(&px, W * 4, PixelFormat::Bgra8Unorm as u32, (W, H), seq * 16_666_667, key)
+            .encode(&px, W * 4, PixelFormat::Bgra8Unorm as u32, seq * 16_666_667, key)
             .unwrap()
             .remove(0);
         assert_eq!(p.keyframe, key);
@@ -218,7 +214,7 @@ fn gaps_and_bad_frames_each_ask_for_one_keyframe() {
     // Decoded: 2, 3, 4, 8, 9, 12. Skipped: 1 (no configuration), 6, 7, 11.
     assert_eq!(report.frames_received, 11);
     assert_eq!(report.frames_decoded, 6, "{report:?}");
-    assert_eq!(report.frames_published, 6, "{report:?}");
+    assert_eq!(report.frames_republished, 6, "{report:?}");
     assert_eq!(report.frames_skipped, 4, "{report:?}");
     assert_eq!(report.decode_errors, 1);
     assert_eq!(report.keyframe_requests, 3);
@@ -260,7 +256,7 @@ fn an_oversized_configuration_is_refused() {
     huge = wire::json_message(Kind::CodecConfig, 0, &cfg).unwrap();
     h.send(&huge);
     let err = h.finish().unwrap_err();
-    assert!(err.to_string().contains("not a publishable size"), "{err}");
+    assert!(err.to_string().contains("is not a size this receiver republishes"), "{err}");
 }
 
 /// A media link that fails mid-stream still yields the report so far.
@@ -275,4 +271,44 @@ fn a_failed_media_link_keeps_the_report() {
     let report = h.finish().unwrap();
     assert_eq!(report.frames_decoded, 1, "{report:?}");
     assert!(report.ended.starts_with("media link failed"), "{report:?}");
+}
+
+/// Wire v1 frames carry exactly one video op; a frame with two is refused
+/// like an undecodable one, and the next keyframe resumes decoding.
+#[test]
+fn a_frame_without_exactly_one_video_op_is_refused() {
+    let mut h = Harness::start("twoops");
+    let mut encode = encoder();
+    h.send(&config());
+    let key = encode(1, true);
+    let mut body = FrameBody::decode(&key.body).unwrap();
+    body.ops.push(body.ops[0].clone());
+    let mut doubled = Message::new(Kind::Frame, 1, body.encode());
+    doubled.header = key.header;
+    h.send(&doubled);
+    h.expect_requests(1);
+    h.send(&config());
+    h.send(&encode(2, true));
+    h.expect_requests(0);
+    let report = h.finish().unwrap();
+    assert_eq!((report.decode_errors, report.frames_decoded), (1, 1), "{report:?}");
+}
+
+/// A peer that never says hello cannot outlast a stop: the scope's watcher
+/// shuts the link, and the run ends at once rather than at the hello timeout.
+#[test]
+fn a_stop_ends_the_wait_for_a_silent_peer() {
+    let (media, _far_media) = support::link_pair();
+    let (control, _far_control) = support::link_pair();
+    let stop = Arc::new(AtomicBool::new(false));
+    let receiver = {
+        let stop = stop.clone();
+        let config = ReceiverConfig::new(support::endpoint("recv-silent"));
+        std::thread::spawn(move || receiver::run(media, control, config, stop, Box::new(|_| {})))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    stop.store(true, Ordering::Relaxed);
+    assert!(receiver.join().unwrap().is_err(), "no hello, no decision");
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
 }

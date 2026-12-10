@@ -11,7 +11,7 @@
 //! [`clock`] and the input relay in [`input_relay`]. With the `vp9` feature it
 //! adds VP9 in software (`vp9`), the sending half for CPU publications
 //! (`sender`) and the receiving half that republishes a CPU source
-//! (`receiver`, `republish`). Input over the link arrives in a later step of
+//! (`receiver`). Input over the link arrives in a later step of
 //! flotilla-org/jackstay#140.
 
 pub mod clock;
@@ -28,10 +28,8 @@ pub mod input_relay;
 pub mod link;
 #[cfg(all(unix, feature = "vp9"))]
 pub mod receiver;
-#[cfg(all(unix, feature = "vp9"))]
-pub mod republish;
 #[cfg(all(unix, any(test, feature = "vp9")))]
-mod scope;
+pub mod scope;
 #[cfg(all(unix, feature = "vp9"))]
 pub mod sender;
 

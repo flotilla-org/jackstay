@@ -91,8 +91,6 @@ pub enum Vp9Error {
     Codec(String),
     #[error("pixel format {0} is not 8-bit BGRA or RGBA")]
     PixelFormat(u32),
-    #[error("frame is {got:?} but the encoder was made for {want:?}")]
-    Size { got: (u32, u32), want: (u32, u32) },
     #[error("frame buffer of {len} bytes is short for {width}x{height} at stride {stride}")]
     Short { len: usize, width: u32, height: u32, stride: u32 },
     #[error("decoder produced an image that is neither I420 nor I444")]
@@ -212,7 +210,6 @@ pub struct Encoder {
     raw: NonNull<RawEncoder>,
     width: u32,
     height: u32,
-    chroma: Chroma,
     first_ns: Option<u64>,
     last_pts: Option<i64>,
 }
@@ -243,7 +240,6 @@ impl Encoder {
             raw: NonNull::new(raw).ok_or_else(|| Vp9Error::Codec("encoder init returned null".into()))?,
             width,
             height,
-            chroma,
             first_ns: None,
             last_pts: None,
         })
@@ -252,11 +248,6 @@ impl Encoder {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
-    }
-
-    #[must_use]
-    pub fn chroma(&self) -> Chroma {
-        self.chroma
     }
 
     /// Converts one frame of 4-byte pixels into the encoder's image and
@@ -268,17 +259,10 @@ impl Encoder {
         pixels: &[u8],
         stride: u32,
         pixel_format: u32,
-        size: (u32, u32),
         timestamp_ns: u64,
         force_keyframe: bool,
     ) -> Result<Vec<Packet>, Vp9Error> {
         let order = Rgb::from_pixel_format(pixel_format).ok_or(Vp9Error::PixelFormat(pixel_format))?;
-        if size != (self.width, self.height) {
-            return Err(Vp9Error::Size {
-                got: size,
-                want: (self.width, self.height),
-            });
-        }
         let (width, height) = (self.width as usize, self.height as usize);
         let needed = (height.saturating_sub(1)) * stride as usize + width * 4;
         if (stride as usize) < width * 4 || pixels.len() < needed {
@@ -478,14 +462,7 @@ mod tests {
         for i in 0..10u32 {
             let src = frame(w, h, i);
             let packets = encoder
-                .encode(
-                    &src,
-                    w * 4,
-                    PixelFormat::Bgra8Unorm as u32,
-                    (w, h),
-                    u64::from(i) * 16_666_667,
-                    i == 5,
-                )
+                .encode(&src, w * 4, PixelFormat::Bgra8Unorm as u32, u64::from(i) * 16_666_667, i == 5)
                 .unwrap();
             assert_eq!(packets.len(), 1, "realtime, no lag: one packet per frame");
             if packets[0].keyframe {
@@ -548,19 +525,12 @@ mod tests {
     }
 
     #[test]
-    fn wrong_size_and_format_are_refused() {
+    fn wrong_format_and_short_buffers_are_refused() {
         let mut encoder = Encoder::new(64, 64, Chroma::Subsampled, &EncoderConfig::default()).unwrap();
         let px = vec![0; 64 * 64 * 4];
+        assert!(matches!(encoder.encode(&px, 256, 99, 0, false), Err(Vp9Error::PixelFormat(99))));
         assert!(matches!(
-            encoder.encode(&px, 256, PixelFormat::Bgra8Unorm as u32, (32, 64), 0, false),
-            Err(Vp9Error::Size { .. })
-        ));
-        assert!(matches!(
-            encoder.encode(&px, 256, 99, (64, 64), 0, false),
-            Err(Vp9Error::PixelFormat(99))
-        ));
-        assert!(matches!(
-            encoder.encode(&px[..100], 256, PixelFormat::Bgra8Unorm as u32, (64, 64), 0, false),
+            encoder.encode(&px[..100], 256, PixelFormat::Bgra8Unorm as u32, 0, false),
             Err(Vp9Error::Short { .. })
         ));
     }

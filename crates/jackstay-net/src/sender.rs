@@ -1,9 +1,10 @@
 //! The sending half for CPU publications: an ordinary Jackstay viewer that
 //! encodes what it acquires in VP9 and sends it over the link.
 //!
-//! It attaches to any CPU publication through the v3 track handshake
-//! (selecting only the video track), so katzensteg, Porthole's CPU sessions
-//! and the X11 adapter all work alike. Frames are converted to 4:2:0 or 4:4:4,
+//! It connects to a CPU publication's Jackstay endpoint (which checks the
+//! publication runs as this user) and attaches through the v3 track
+//! handshake, selecting only the video track, so katzensteg, Porthole's CPU
+//! sessions and the X11 adapter all work alike. Frames are converted to 4:2:0 or 4:4:4,
 //! as the codec decision says, encoded, and sent with the wire format in
 //! [`crate::wire`]: a `CodecConfig` before every keyframe, then `Frame`
 //! messages carrying the source's descriptor and timestamps untouched. The
@@ -12,13 +13,15 @@
 //!
 //! Threads: the caller's thread acquires, converts and encodes (libvpx is
 //! synchronous); a sender thread writes the media stream; a control thread
-//! answers clock pings and takes keyframe requests and targets. Drop happens
+//! answers clock pings and takes keyframe requests and targets; the scope's
+//! watcher turns a stop into closed streams and a cancelled arena wait. Drop happens
 //! at the sender, as in Porthole's bridge: one slot holds the newest keyframe
 //! with its configuration, one the newest delta; a keyframe replaces whatever
 //! is queued and a newer delta replaces a queued one. The receiver sees the
 //! sequence gap and asks for a keyframe.
 
 use std::{
+    io::Write,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -33,48 +36,22 @@ use jackstay::{
     },
     handshake::{self, Kind as TrackKind, Selected},
     input::Mode,
-    local,
+    local::{self, Endpoint},
 };
 use jackstay_graph::{Chroma, ChromaPolicy, Codec, CodecDecision, Target, decide};
 
 use crate::{
-    link::LinkStream,
+    link::{Error, Socket},
     scope::Scope,
     vp9::{self, Encoder, EncoderConfig},
     wire::{self, CodecConfig, FrameBody, Hello, Kind, Message, Op, Rect, Role, flags},
 };
 
-#[derive(Debug, thiserror::Error)]
-pub enum SenderError {
-    #[error("source handshake: {0}")]
-    Handshake(#[from] handshake::Error),
-    #[error("source offers no video track")]
-    NoVideo,
-    #[error("arena: {0}")]
-    Arena(String),
-    #[error("vp9: {0}")]
-    Vp9(#[from] vp9::Vp9Error),
-    #[error("wire: {0}")]
-    Wire(#[from] wire::WireError),
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("codec decision: {0}")]
-    Decision(#[from] jackstay_graph::DecisionError),
-    #[error("decided on {0:?}, which this sender cannot encode")]
-    Codec(Codec),
-    #[error("peer sent {0:?} where a hello was expected")]
-    BadHello(Kind),
-    #[error("peer token does not match the export grant")]
-    Token,
-    #[error("link closed before the peer's hello")]
-    NoHello,
-}
-
 /// Encoder failures in a row after which the run ends with the last one.
 const MAX_CONSECUTIVE_FAILURES: u32 = 30;
 
-fn arena<E: std::fmt::Display>(e: E) -> SenderError {
-    SenderError::Arena(e.to_string())
+fn source_error<E: std::fmt::Display>(e: E) -> Error {
+    Error::Source(e.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -119,46 +96,31 @@ pub struct SenderReport {
     pub ended: String,
 }
 
-/// A CPU publication attached as a viewer of its video track.
-pub struct CpuSource {
-    setup: CpuSetupClient,
-    consumer: ArenaConsumer,
-    // Kept for the connection's lifetime; this half reads none of them.
-    _tracks: handshake::Tracks,
-    _doorbell: Option<jackstay::audio::Doorbell>,
-}
+/// The parts of a CPU publication attached as a viewer of its video track.
+type Attached = (CpuSetupClient, ArenaConsumer, handshake::Tracks, Option<jackstay::audio::Doorbell>);
 
-impl CpuSource {
-    /// Runs the v3 track handshake on a connected publication socket,
-    /// selects its video track, and attaches to the CPU arena.
-    pub fn attach(stream: local::Stream, holding: u32) -> Result<Self, SenderError> {
-        let offered = handshake::connect(stream)?;
-        let video = offered
-            .offer()
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Video)
-            .ok_or(SenderError::NoVideo)?
-            .id;
-        let connected = offered.select(
-            &[Selected {
-                id: video,
-                required: true,
-                write: false,
-            }],
-            Mode::Cooperative,
-        )?;
-        // SAFETY: this process made the connection and is its only user; the
-        // publication behind it is the arena's sole producer.
-        let mut setup = unsafe { CpuSetupClient::from_stream(connected.media) };
-        let consumer = setup.attach(holding.max(1)).map_err(arena)?;
-        Ok(Self {
-            setup,
-            consumer,
-            _tracks: connected.tracks,
-            _doorbell: connected.doorbell,
-        })
-    }
+/// Connects to the publication at `endpoint`, runs the v3 track handshake
+/// selecting its video track, and attaches to the CPU arena.
+fn attach(endpoint: &Endpoint, holding: u32) -> Result<Attached, Error> {
+    let offered = handshake::connect(local::connect(endpoint).map_err(source_error)?.into_stream()).map_err(source_error)?;
+    let video = offered
+        .offer()
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video)
+        .ok_or(Error::Source("the source offers no video track".into()))?
+        .id;
+    let selected = Selected {
+        id: video,
+        required: true,
+        write: false,
+    };
+    let connected = offered.select(&[selected], Mode::Cooperative).map_err(source_error)?;
+    // SAFETY: this process made the connection and is its only user; the
+    // publication behind it is the arena's sole producer.
+    let mut setup = unsafe { CpuSetupClient::from_stream(connected.media) };
+    let consumer = setup.attach(holding.max(1)).map_err(source_error)?;
+    Ok((setup, consumer, connected.tracks, connected.doorbell))
 }
 
 // ---- sender queue ----------------------------------------------------------
@@ -203,12 +165,12 @@ impl Queue {
         self.ready.notify_all();
     }
 
-    fn run<S: LinkStream>(&self, media: S) {
+    fn run(&self, media: Socket) {
         self.write_all(media);
         self.done.store(true, Ordering::Release);
     }
 
-    fn write_all<S: LinkStream>(&self, mut media: S) {
+    fn write_all(&self, mut media: Socket) {
         loop {
             let next = {
                 let mut s = self.slots.lock().expect("queue poisoned");
@@ -250,10 +212,11 @@ struct ControlState {
     keyframe_requests: u64,
 }
 
-fn control_loop<S: LinkStream>(mut reader: S, writer: Arc<Mutex<S>>, state: Arc<Mutex<ControlState>>, stop: Arc<AtomicBool>) {
+/// Reads control messages and writes the replies; the only writer on control.
+fn control_loop(mut control: Socket, state: Arc<Mutex<ControlState>>, stop: Arc<AtomicBool>) {
     let mut seq = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        let Ok(Some(message)) = Message::read_from(&mut reader) else {
+        let Ok(Some(message)) = Message::read_from(&mut control) else {
             break;
         };
         let reply = match message.header.kind {
@@ -292,7 +255,7 @@ fn control_loop<S: LinkStream>(mut reader: S, writer: Arc<Mutex<S>>, state: Arc<
         };
         if let Some(reply) = reply {
             seq += 1;
-            if reply.write_to(&mut *writer.lock().expect("control writer poisoned")).is_err() {
+            if reply.write_to(&mut control).is_err() {
                 break;
             }
         }
@@ -302,33 +265,19 @@ fn control_loop<S: LinkStream>(mut reader: S, writer: Arc<Mutex<S>>, state: Arc<
 
 // ---- the half --------------------------------------------------------------
 
-fn exchange_hello<S: LinkStream>(control: &S, config: &SenderConfig) -> Result<CodecDecision, SenderError> {
+fn exchange_hello(control: &mut Socket, config: &SenderConfig) -> Result<CodecDecision, Error> {
     let mine = vp9::capabilities(&config.encoder);
-    let mut writer = control.try_clone_link()?;
-    wire::json_message(
-        Kind::Hello,
-        0,
-        &Hello {
-            role: Role::Egress,
-            protocol_version: wire::VERSION,
-            capabilities: mine,
-            chroma_policy: config.chroma_policy,
-            token: config.token.clone(),
-        },
-    )?
-    .write_to(&mut writer)?;
-    let mut reader = control.try_clone_link()?;
-    let peer = Message::read_from(&mut reader)?.ok_or(SenderError::NoHello)?;
-    if peer.header.kind != Kind::Hello {
-        return Err(SenderError::BadHello(peer.header.kind));
-    }
-    let peer: Hello = wire::json_body(&peer)?;
-    if !wire::token_matches(&config.token, &peer.token) {
-        return Err(SenderError::Token);
-    }
+    let hello = Hello {
+        role: Role::Egress,
+        protocol_version: wire::VERSION,
+        capabilities: mine,
+        chroma_policy: config.chroma_policy,
+        token: config.token.clone(),
+    };
+    let peer = wire::exchange_hello(control, &hello, true)?;
     let decision = decide(config.chroma_policy, mine, peer.capabilities)?;
     if decision.codec != Codec::Vp9 {
-        return Err(SenderError::Codec(decision.codec));
+        return Err(Error::Codec(decision.codec));
     }
     Ok(decision)
 }
@@ -340,7 +289,7 @@ fn frame_messages(
     descriptor: &jackstay::acquisition::arena::FrameDescriptor,
     seq: u64,
     chroma: Chroma,
-) -> Result<(Option<Message>, Message), SenderError> {
+) -> Result<(Option<Message>, Message), Error> {
     let body = FrameBody {
         descriptor: *descriptor,
         ops: vec![Op::Video {
@@ -379,32 +328,28 @@ fn frame_messages(
 }
 
 /// Runs the sending half until the publication closes, the link drops or
-/// `stop` is set. `source` is a connected publication socket; `media` and
+/// `stop` is set. `source` is the publication's endpoint; `media` and
 /// `control` are the link's two streams. Blocks the calling thread.
-pub fn run<S: LinkStream>(
-    source: local::Stream,
-    media: S,
-    control: S,
+pub fn run(
+    source: &Endpoint,
+    media: Socket,
+    mut control: Socket,
     config: SenderConfig,
     stop: Arc<AtomicBool>,
-) -> Result<SenderReport, SenderError> {
-    let mut scope = Scope::new(stop.clone(), &media, &control)?;
+) -> Result<SenderReport, Error> {
+    let cancellation = Cancellation::new()?;
+    let mut scope = Scope::new(stop.clone(), [&media, &control], Some(cancellation.clone()))?;
     let mut report = SenderReport {
         libvpx: vp9::version(),
         ..SenderReport::default()
     };
 
     // 1. attach to the publication, then hello in both directions
-    let CpuSource {
-        mut setup,
-        mut consumer,
-        _tracks,
-        _doorbell,
-    } = CpuSource::attach(source, config.holding)?;
-    let decision = exchange_hello(&control, &config)?;
+    let (mut setup, mut consumer, _tracks, _doorbell) = attach(source, config.holding)?;
+    let decision = exchange_hello(&mut control, &config)?;
     report.decision = Some(decision.clone());
 
-    // 2. threads: media writer, control reader, wait canceller
+    // 2. threads: media writer, control
     let queue = Arc::new(Queue::default());
     {
         let queue = queue.clone();
@@ -416,21 +361,9 @@ pub fn run<S: LinkStream>(
     }
     let control_state = Arc::new(Mutex::new(ControlState::default()));
     {
-        let writer = Arc::new(Mutex::new(control.try_clone_link()?));
         let state = control_state.clone();
         let stop = stop.clone();
-        scope.spawn("jackstay-net-send-control", move || control_loop(control, writer, state, stop))?;
-    }
-    let cancellation = Cancellation::new()?;
-    {
-        let cancellation = cancellation.clone();
-        let stop = stop.clone();
-        scope.spawn("jackstay-net-send-cancel", move || {
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = cancellation.cancel();
-        })?;
+        scope.spawn("jackstay-net-send-control", move || control_loop(control, state, stop))?;
     }
 
     // 3. acquire, convert, encode
@@ -441,7 +374,7 @@ pub fn run<S: LinkStream>(
     let mut force_keyframe = true;
     let mut requested_epoch: Option<u64> = None;
     let mut failures = 0u32;
-    let outcome = (|| -> Result<(), SenderError> {
+    let outcome = (|| -> Result<(), Error> {
         loop {
             if stop.load(Ordering::Relaxed) {
                 report.ended = "stopped (link or interrupt)".into();
@@ -449,7 +382,7 @@ pub fn run<S: LinkStream>(
             }
             let before = consumer.events();
             let mut interest = WaitInterest::DATA;
-            match consumer.acquire_latest(last_cursor).map_err(arena)? {
+            match consumer.acquire_latest(last_cursor).map_err(source_error)? {
                 AcquireOutcome::Frame(lease) => {
                     report.frames_acquired += 1;
                     let descriptor = *lease.descriptor();
@@ -478,7 +411,6 @@ pub fn run<S: LinkStream>(
                         lease.bytes(),
                         descriptor.stride,
                         descriptor.pixel_format,
-                        size,
                         descriptor.timestamp_ns,
                         force_keyframe,
                     ) {
@@ -522,7 +454,7 @@ pub fn run<S: LinkStream>(
                     if requested_epoch != Some(before.reconfiguration_epoch) {
                         requested_epoch = Some(before.reconfiguration_epoch);
                         consumer.relinquish_configuration();
-                        if let Some(ConfigurationInstall::Installed) = setup.install_configuration(&mut consumer).map_err(arena)? {
+                        if let Some(ConfigurationInstall::Installed) = setup.install_configuration(&mut consumer).map_err(source_error)? {
                             continue;
                         }
                     }
@@ -532,7 +464,7 @@ pub fn run<S: LinkStream>(
             }
             match consumer
                 .wait(before, interest, &cancellation, Some(Duration::from_millis(50)))
-                .map_err(arena)?
+                .map_err(source_error)?
             {
                 WaitOutcome::Cancelled => {
                     report.ended = "stopped (link or interrupt)".into();

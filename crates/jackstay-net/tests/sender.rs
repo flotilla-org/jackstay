@@ -5,7 +5,6 @@
 #![cfg(all(unix, feature = "vp9"))]
 
 use std::{
-    os::unix::net::UnixStream,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jackstay::local;
 use jackstay_graph::{Chroma, ChromaPolicy, Codec};
 use jackstay_net::{
     convert::Rgb,
@@ -30,13 +28,13 @@ fn sends_decodable_vp9_and_answers_control() {
     let (width, height) = (320, 192);
     let (source, endpoint) = support::start("sender", width, height);
 
-    let (media, mut far_media) = UnixStream::pair().unwrap();
-    let (control, mut far_control) = UnixStream::pair().unwrap();
+    let (media, mut far_media) = support::link_pair();
+    let (control, mut far_control) = support::link_pair();
     let stop = Arc::new(AtomicBool::new(false));
     let sender = {
-        let stream = local::connect(&endpoint).unwrap().into_stream();
+        let endpoint = endpoint.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || sender::run(stream, media, control, SenderConfig::default(), stop))
+        std::thread::spawn(move || sender::run(&endpoint, media, control, SenderConfig::default(), stop))
     };
 
     // The receiving half's hello, after the sender's.

@@ -1,21 +1,24 @@
 //! The receiving half: decodes what arrives over the link and republishes it
-//! as a local Jackstay CPU source ([`crate::republish`]).
+//! as a local Jackstay CPU source.
 //!
 //! The link's peer speaks first: its hello, then ours, then both sides run
-//! the same codec decision. The publication is bound when the first codec
-//! configuration arrives, sized from it. Frames wait for a keyframe after a
-//! start, a sequence gap or a decode error, and each wait sends one keyframe
-//! request. Republished frames keep the source's sequence and carry its
-//! timestamp mapped onto this host's clock by the ping estimate (or this
-//! host's time until the first pong).
+//! the same codec decision. The republished source is a `jackstay-producer`
+//! source at a Jackstay endpoint, started when the first codec configuration
+//! arrives and sized from it; consumers attach to it exactly as they would to
+//! katzensteg or Porthole. The decoder fills a newest-frame slot that the
+//! source's pump takes from, so a slow pump drops stale frames rather than
+//! holding up the link.
 //!
-//! Threads: the caller's thread reads media, decodes and publishes (libvpx
-//! is synchronous); a control writer sends the target, pings once a second
-//! and forwards keyframe requests; a control reader takes the pongs; a
-//! maintenance thread polls the arena's cleanup.
+//! Frames wait for a keyframe after a start, a sequence gap or a decode
+//! error, and each wait sends one keyframe request. Republished frames keep
+//! the source's sequence and carry its timestamp mapped onto this host's
+//! clock by the ping estimate (or this host's time until the first pong).
+//!
+//! Threads: the caller's thread reads media and decodes (libvpx is
+//! synchronous); a control writer sends the target, pings once a second and
+//! forwards keyframe requests; a control reader takes the pongs.
 
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,56 +27,50 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jackstay::acquisition::arena::{ArenaConfig, PublishOutcome};
+use jackstay::{
+    acquisition::arena::{ArenaConfig, FrameDescriptor},
+    input::{self, Operation, Outcome, Work},
+    local::Endpoint,
+    model::{ColorSpace, DamageKind, FrameSyncKind, PayloadKind, PixelFormat},
+};
 use jackstay_graph::{ChromaPolicy, Codec, CodecCapabilities, CodecDecision, Target, decide};
+use jackstay_producer::{Builder, Frame, Producer, Source};
 
 use crate::{
     clock::{ClockEstimator, Estimate, Sample},
     convert::Rgb,
-    link::LinkStream,
-    republish::{self, Publication, PublishError},
+    link::{Error, Socket},
     scope::Scope,
-    vp9::{self, Decoder},
+    vp9::Decoder,
     wire::{self, CodecConfig, FrameBody, Hello, Kind, Message, Op, Role, flags},
 };
 
-#[derive(Debug, thiserror::Error)]
-pub enum ReceiverError {
-    #[error("publication: {0}")]
-    Publish(#[from] PublishError),
-    #[error("vp9: {0}")]
-    Vp9(#[from] vp9::Vp9Error),
-    #[error("wire: {0}")]
-    Wire(#[from] wire::WireError),
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("codec decision: {0}")]
-    Decision(#[from] jackstay_graph::DecisionError),
-    #[error("decided on {0:?}, which this receiver cannot decode")]
-    Codec(Codec),
-    #[error("peer configured {got:?} but the decision was {want:?}")]
-    Mismatch {
-        got: (Codec, jackstay_graph::Chroma),
-        want: (Codec, jackstay_graph::Chroma),
-    },
-    #[error("peer sent {0:?} where a hello was expected")]
-    BadHello(Kind),
-    #[error("peer token does not match the export grant")]
-    Token,
-    #[error("link closed before the peer's hello")]
-    NoHello,
+/// The largest width or height republished; VP9 allows 65536, but a frame
+/// that size would be 16 GiB of BGRA.
+pub const MAX_DIMENSION: u32 = 16384;
+
+/// Bytes in a `width` x `height` BGRA frame, refusing an empty or oversized
+/// one. Sizes come from the peer, so nothing here may overflow.
+pub fn frame_bytes(width: u32, height: u32) -> Result<usize, Error> {
+    let size = Error::Size { width, height };
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(size);
+    }
+    (width as usize)
+        .checked_mul(4)
+        .and_then(|row| row.checked_mul(height as usize))
+        .ok_or(size)
 }
 
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
-    /// Where to bind the republished source. Must not exist.
-    pub publish: PathBuf,
-    /// The source label the republished offer carries.
-    pub label: String,
+    /// Where to republish. Its name is also the offer's source label.
+    pub publish: Endpoint,
     pub chroma_policy: ChromaPolicy,
     pub token: String,
     /// Sent to the peer once, at the start.
     pub target: Target,
+    /// The republished arena; its payload capacity comes from the stream.
     pub arena: ArenaConfig,
     /// Offer 4:4:4 (VP9 profile 1). The sender must offer it too.
     pub accept_444: bool,
@@ -82,9 +79,8 @@ pub struct ReceiverConfig {
 
 impl ReceiverConfig {
     #[must_use]
-    pub fn new(publish: PathBuf) -> Self {
+    pub fn new(publish: Endpoint) -> Self {
         Self {
-            label: publish.display().to_string(),
             publish,
             chroma_policy: ChromaPolicy::Prefer444,
             token: String::new(),
@@ -120,8 +116,10 @@ pub struct ReceiverReport {
     pub decision: Option<CodecDecision>,
     pub frames_received: u64,
     pub frames_decoded: u64,
-    pub frames_published: u64,
-    pub frames_dropped_by_arena: u64,
+    /// Decoded frames handed to the republished source.
+    pub frames_republished: u64,
+    /// Decoded frames replaced by a newer one before the source took them.
+    pub frames_superseded: u64,
     /// Frames skipped while waiting for a keyframe.
     pub frames_skipped: u64,
     pub decode_errors: u64,
@@ -133,48 +131,64 @@ pub struct ReceiverReport {
     pub ended: String,
 }
 
-fn exchange_hello<S: LinkStream>(control: &S, config: &ReceiverConfig) -> Result<CodecDecision, ReceiverError> {
-    let mut reader = control.try_clone_link()?;
-    let peer = Message::read_from(&mut reader)?.ok_or(ReceiverError::NoHello)?;
-    if peer.header.kind != Kind::Hello {
-        return Err(ReceiverError::BadHello(peer.header.kind));
+/// The newest decoded frame, and spent buffers to decode the next into.
+#[derive(Default)]
+struct Slot {
+    newest: Option<Frame>,
+    spare: Vec<Vec<u8>>,
+}
+
+/// The republished source's producer: hands the source the newest frame.
+struct Republisher(Arc<Mutex<Slot>>);
+
+impl Producer for Republisher {
+    fn frame(&mut self) -> Option<Frame> {
+        self.0.lock().expect("slot poisoned").newest.take()
     }
-    let peer: Hello = wire::json_body(&peer)?;
-    if !wire::token_matches(&config.token, &peer.token) {
-        return Err(ReceiverError::Token);
+
+    fn recycle(&mut self, frame: Frame) {
+        let mut slot = self.0.lock().expect("slot poisoned");
+        if slot.spare.len() < 2 {
+            slot.spare.push(frame.bytes);
+        }
     }
+
+    fn execute(&mut self, work: Work) -> Outcome {
+        match work.operation {
+            Operation::Cleanup { .. } => Outcome::Executed,
+            Operation::Event(_) => Outcome::Unsupported,
+        }
+    }
+}
+
+fn exchange_hello(control: &mut Socket, config: &ReceiverConfig) -> Result<CodecDecision, Error> {
     let mine = config.capabilities();
-    let mut writer = control.try_clone_link()?;
-    wire::json_message(
-        Kind::Hello,
-        0,
-        &Hello {
-            role: Role::Ingress,
-            protocol_version: wire::VERSION,
-            capabilities: mine,
-            chroma_policy: config.chroma_policy,
-            token: config.token.clone(),
-        },
-    )?
-    .write_to(&mut writer)?;
+    let hello = Hello {
+        role: Role::Ingress,
+        protocol_version: wire::VERSION,
+        capabilities: mine,
+        chroma_policy: config.chroma_policy,
+        token: config.token.clone(),
+    };
+    let peer = wire::exchange_hello(control, &hello, false)?;
     // Both ends decide with the sender's policy, so they agree.
     let decision = decide(peer.chroma_policy, peer.capabilities, mine)?;
     if decision.codec != Codec::Vp9 {
-        return Err(ReceiverError::Codec(decision.codec));
+        return Err(Error::Codec(decision.codec));
     }
     Ok(decision)
 }
 
 /// Sends the target, then a clock ping once a second and each keyframe request.
-fn control_writer<S: LinkStream>(
-    mut writer: S,
+fn control_writer(
+    mut writer: Socket,
     target: Target,
     pending_ping: Arc<Mutex<Option<u64>>>,
     keyframe_requests: mpsc::Receiver<()>,
     stop: Arc<AtomicBool>,
 ) {
     let mut seq = 0u64;
-    let mut send = |kind: Kind, body: Vec<u8>, writer: &mut S| {
+    let mut send = |kind: Kind, body: Vec<u8>, writer: &mut Socket| {
         seq += 1;
         Message::new(kind, seq, body).write_to(writer).is_ok()
     };
@@ -207,12 +221,7 @@ fn control_writer<S: LinkStream>(
 }
 
 /// Reads the peer's control messages: clock pongs feed the estimator.
-fn control_reader<S: LinkStream>(
-    mut reader: S,
-    pending_ping: Arc<Mutex<Option<u64>>>,
-    clock: Arc<Mutex<ClockEstimator>>,
-    stop: Arc<AtomicBool>,
-) {
+fn control_reader(mut reader: Socket, pending_ping: Arc<Mutex<Option<u64>>>, clock: Arc<Mutex<ClockEstimator>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         let Ok(Some(m)) = Message::read_from(&mut reader) else { break };
         if m.header.kind == Kind::ClockPong {
@@ -231,21 +240,29 @@ fn control_reader<S: LinkStream>(
     stop.store(true, Ordering::Relaxed);
 }
 
+/// The single video op of a frame, or `None` for any other shape: wire v1
+/// carries exactly one full-frame video op per frame.
+fn single_video_op(body: &[u8]) -> Option<(FrameDescriptor, Vec<u8>)> {
+    let body = FrameBody::decode(body).ok()?;
+    let [Op::Video { access_unit, .. }] = <[Op; 1]>::try_from(body.ops).ok()?;
+    Some((body.descriptor, access_unit))
+}
+
 /// Runs the receiving half until the link closes or `stop` is set. `on_ready`
-/// is called once, when the republished source is bound. Blocks the calling
-/// thread.
-pub fn run<S: LinkStream>(
-    mut media: S,
-    control: S,
+/// is called once, when the republished source is listening. Blocks the
+/// calling thread.
+pub fn run(
+    mut media: Socket,
+    mut control: Socket,
     config: ReceiverConfig,
     stop: Arc<AtomicBool>,
-    on_ready: Box<dyn FnOnce(&std::path::Path) + Send>,
-) -> Result<ReceiverReport, ReceiverError> {
-    let mut scope = Scope::new(stop.clone(), &media, &control)?;
+    on_ready: Box<dyn FnOnce(&Endpoint) + Send>,
+) -> Result<ReceiverReport, Error> {
+    let mut scope = Scope::new(stop.clone(), [&media, &control], None)?;
     let mut report = ReceiverReport::default();
 
     // 1. hello in both directions, then the decision
-    let decision = exchange_hello(&control, &config)?;
+    let decision = exchange_hello(&mut control, &config)?;
     report.decision = Some(decision.clone());
 
     // 2. control threads
@@ -253,7 +270,7 @@ pub fn run<S: LinkStream>(
     let pending_ping = Arc::new(Mutex::new(None));
     let (keyframe_tx, keyframe_rx) = mpsc::channel::<()>();
     {
-        let writer = control.try_clone_link()?;
+        let writer = control.try_clone()?;
         let pending = pending_ping.clone();
         let stop = stop.clone();
         let target = config.target;
@@ -270,32 +287,16 @@ pub fn run<S: LinkStream>(
         })?;
     }
 
-    // 3. the media loop; the publication appears with the first configuration
-    let publication: Arc<Mutex<Option<Publication>>> = Arc::new(Mutex::new(None));
-    {
-        let publication = publication.clone();
-        let stop = stop.clone();
-        scope.spawn("jackstay-net-recv-maintain", move || {
-            while !stop.load(Ordering::Relaxed) {
-                if let Some(p) = publication.lock().expect("publication poisoned").as_mut() {
-                    p.maintain();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        })?;
-    }
+    // 3. the media loop; the source starts with the first configuration
+    let slot = Arc::new(Mutex::new(Slot::default()));
+    let mut source: Option<Source> = None;
     let mut decoder = Decoder::new(config.decoder_threads)?;
-    let mut pixels = Vec::new();
     let mut on_ready = Some(on_ready);
     let mut last_seq: Option<u64> = None;
     let mut waiting_for_keyframe = true;
     // Whether this wait for a keyframe has asked for one: one request each.
     let mut requested = false;
-    let request_keyframe = |report: &mut ReceiverReport| {
-        report.keyframe_requests += 1;
-        let _ = keyframe_tx.send(());
-    };
-    let outcome = (|| -> Result<(), ReceiverError> {
+    let outcome = (|| -> Result<(), Error> {
         loop {
             if stop.load(Ordering::Relaxed) {
                 report.ended = "stopped (control link or interrupt)".into();
@@ -322,26 +323,24 @@ pub fn run<S: LinkStream>(
                 Kind::CodecConfig => {
                     let cfg: CodecConfig = wire::json_body(&message)?;
                     if (cfg.codec, cfg.chroma) != (decision.codec, decision.chroma) {
-                        return Err(ReceiverError::Mismatch {
+                        return Err(Error::Mismatch {
                             got: (cfg.codec, cfg.chroma),
                             want: (decision.codec, decision.chroma),
                         });
                     }
-                    republish::frame_bytes(cfg.width, cfg.height)?;
+                    let payload = frame_bytes(cfg.width, cfg.height)?;
                     report.configurations += 1;
                     // A later configuration with another size needs nothing
-                    // here: the decoder follows the stream, and publishing a
-                    // frame of a new size reconfigures the arena.
-                    let mut slot = publication.lock().expect("publication poisoned");
-                    if slot.is_none() {
-                        *slot = Some(Publication::bind(
-                            &config.publish,
-                            &config.label,
-                            &config.arena,
-                            cfg.width,
-                            cfg.height,
-                        )?);
-                        drop(slot);
+                    // here: the decoder follows the stream, and the source
+                    // reconfigures its arena for a frame of a new size.
+                    if source.is_none() {
+                        let arena = ArenaConfig {
+                            payload_capacity: payload,
+                            ..config.arena
+                        };
+                        let republisher = Republisher(slot.clone());
+                        let started = Builder::new(config.publish.clone(), arena, input::Config::default(), republisher).start()?;
+                        source = Some(started);
                         if let Some(ready) = on_ready.take() {
                             ready(&config.publish);
                         }
@@ -352,83 +351,90 @@ pub fn run<S: LinkStream>(
                     let keyframe = message.header.flags & flags::KEYFRAME != 0;
                     let gap = last_seq.is_some_and(|s| message.header.seq != s + 1);
                     last_seq = Some(message.header.seq);
-                    if keyframe {
+                    // A keyframe ends a wait only once there is a source to
+                    // publish to: the sender configures before its first.
+                    let frame = if keyframe && source.is_some() {
                         waiting_for_keyframe = false;
                         requested = false;
-                    } else if gap || waiting_for_keyframe {
-                        if !requested {
-                            request_keyframe(&mut report);
-                            requested = true;
-                        }
-                        waiting_for_keyframe = true;
-                        report.frames_skipped += 1;
-                        continue;
-                    }
-                    if publication.lock().expect("publication poisoned").is_none() {
-                        // A sender always configures before its first
-                        // keyframe; a frame without one has nothing to decode
-                        // with, so this is still a wait for a keyframe.
-                        if !requested {
-                            request_keyframe(&mut report);
-                            requested = true;
-                        }
-                        waiting_for_keyframe = true;
-                        report.frames_skipped += 1;
-                        continue;
-                    }
-                    let body = FrameBody::decode(&message.body)?;
-                    let ops = body.ops.len();
-                    for (i, op) in body.ops.into_iter().enumerate() {
-                        let Op::Video { access_unit, .. } = op;
-                        // A bad op ends the frame: wait for a keyframe, and
-                        // count the ops it leaves behind as skipped.
-                        let mut resync = |e: &dyn std::fmt::Display, report: &mut ReceiverReport| {
-                            report.decode_errors += 1;
-                            report.frames_skipped += (ops - i - 1) as u64;
-                            eprintln!("jackstay-net receiver: {e}");
-                            waiting_for_keyframe = true;
-                            requested = true;
-                            request_keyframe(report);
-                        };
-                        let decoded = match decoder.decode(&access_unit, Rgb::Bgra, &mut pixels) {
-                            Ok(Some(decoded)) => decoded,
-                            Ok(None) => continue,
+                        single_video_op(&message.body)
+                    } else if gap || waiting_for_keyframe || source.is_none() {
+                        None
+                    } else {
+                        single_video_op(&message.body)
+                    };
+                    let decoded = frame.and_then(|(descriptor, access_unit)| {
+                        let mut slot_bytes = slot.lock().expect("slot poisoned").spare.pop().unwrap_or_default();
+                        match decoder.decode(&access_unit, Rgb::Bgra, &mut slot_bytes) {
+                            Ok(Some(d)) if frame_bytes(d.width, d.height).is_ok_and(|n| n == slot_bytes.len()) => {
+                                Some(Some((descriptor, d, slot_bytes)))
+                            }
+                            Ok(Some(d)) => {
+                                eprintln!("jackstay-net receiver: refusing a decoded {}x{} frame", d.width, d.height);
+                                None
+                            }
+                            Ok(None) => Some(None),
                             Err(e) => {
-                                resync(&e, &mut report);
-                                break;
+                                eprintln!("jackstay-net receiver: {e}");
+                                None
                             }
-                        };
-                        report.frames_decoded += 1;
-                        let timestamp = clock
-                            .lock()
-                            .expect("clock poisoned")
-                            .estimate()
-                            .map_or_else(crate::host_now_ns, |e| e.local_from_remote(body.descriptor.timestamp_ns));
-                        let mut slot = publication.lock().expect("publication poisoned");
-                        let p = slot.as_mut().expect("bound before any decode");
-                        match p.publish(&pixels, decoded.width, decoded.height, body.descriptor.sequence, timestamp) {
-                            Ok(PublishOutcome::Published { .. }) => report.frames_published += 1,
-                            Ok(PublishOutcome::Dropped) => report.frames_dropped_by_arena += 1,
-                            // A decoded size this side will not publish
-                            // rejects the frame, like a decode error.
-                            Err(e @ (PublishError::Size { .. } | PublishError::Short { .. })) => {
-                                resync(&e, &mut report);
-                                break;
-                            }
-                            Err(e) => return Err(e.into()),
                         }
+                    });
+                    let Some(decoded) = decoded else {
+                        // Waiting, a gap, no source yet, or a bad frame: skip
+                        // it and wait for a keyframe, asking once per wait.
+                        if !waiting_for_keyframe && !gap && source.is_some() {
+                            report.decode_errors += 1;
+                        } else {
+                            report.frames_skipped += 1;
+                        }
+                        waiting_for_keyframe = true;
+                        if !requested {
+                            requested = true;
+                            report.keyframe_requests += 1;
+                            let _ = keyframe_tx.send(());
+                        }
+                        continue;
+                    };
+                    let Some((descriptor, d, bytes)) = decoded else { continue };
+                    report.frames_decoded += 1;
+                    let timestamp_ns = clock
+                        .lock()
+                        .expect("clock poisoned")
+                        .estimate()
+                        .map_or_else(crate::host_now_ns, |e| e.local_from_remote(descriptor.timestamp_ns));
+                    let frame = Frame {
+                        descriptor: FrameDescriptor {
+                            sequence: descriptor.sequence,
+                            timestamp_ns,
+                            width: d.width,
+                            height: d.height,
+                            stride: d.width * 4,
+                            pixel_format: PixelFormat::Bgra8Unorm as u32,
+                            color_space: ColorSpace::Srgb as u32,
+                            sync_kind: FrameSyncKind::CpuCopyComplete as u32,
+                            damage_kind: DamageKind::FullFrame as u32,
+                            payload_kind: PayloadKind::CpuShm as u32,
+                            ..FrameDescriptor::default()
+                        },
+                        bytes,
+                    };
+                    let mut slot = slot.lock().expect("slot poisoned");
+                    if let Some(old) = slot.newest.replace(frame) {
+                        report.frames_superseded += 1;
+                        slot.spare.push(old.bytes);
                     }
+                    report.frames_republished += 1;
                 }
                 Kind::Hello | Kind::Target | Kind::Release | Kind::KeyframeRequest | Kind::ClockPing | Kind::ClockPong | Kind::Input => {}
             }
         }
     })();
 
-    // 4. stop the threads, then the publication
+    // 4. stop the threads, then the source
     scope.finish();
     report.clock = clock.lock().expect("clock poisoned").estimate();
-    if let Some(mut p) = publication.lock().expect("publication poisoned").take() {
-        p.shutdown();
+    if let Some(source) = source {
+        source.stop()?;
     }
     outcome.map(|()| report)
 }

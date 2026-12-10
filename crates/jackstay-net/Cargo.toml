@@ -9,7 +9,7 @@ description = "Carries a Jackstay publication between hosts: link framing, clock
 
 [features]
 # VP9 in software through the system libvpx (BSD), found with pkg-config.
-vp9 = ["dep:cc", "dep:pkg-config"]
+vp9 = ["dep:cc", "dep:pkg-config", "dep:jackstay-producer"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
@@ -18,6 +18,7 @@ pkg-config = { version = "0.3", optional = true }
 [dependencies]
 jackstay = { path = "../jackstay" }
 jackstay-graph = { path = "../jackstay-graph" }
+jackstay-producer = { path = "../jackstay-producer", optional = true }
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }

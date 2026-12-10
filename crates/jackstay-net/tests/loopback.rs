@@ -5,8 +5,6 @@
 #![cfg(all(unix, feature = "vp9"))]
 
 use std::{
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,6 +26,7 @@ use jackstay::{
 };
 use jackstay_graph::{Chroma, Codec};
 use jackstay_net::{
+    link,
     receiver::{self, ReceiverConfig, ReceiverReport},
     sender::{self, SenderConfig, SenderReport},
 };
@@ -37,23 +36,30 @@ mod support;
 
 struct Link {
     stop: Arc<AtomicBool>,
-    sender: JoinHandle<Result<SenderReport, sender::SenderError>>,
-    receiver: JoinHandle<Result<ReceiverReport, receiver::ReceiverError>>,
-    published: PathBuf,
+    sender: JoinHandle<Result<SenderReport, link::Error>>,
+    receiver: JoinHandle<Result<ReceiverReport, link::Error>>,
+    published: local::Endpoint,
 }
 
 /// Sender and receiver joined by socket pairs; returns once the receiver has
 /// bound the republished source.
-fn link(endpoint: &local::Endpoint, dir: &Path, sender_config: SenderConfig, mut receiver_config: ReceiverConfig) -> Link {
-    let (media_a, media_b) = UnixStream::pair().unwrap();
-    let (control_a, control_b) = UnixStream::pair().unwrap();
+fn link(endpoint: &local::Endpoint, name: &str, sender_config: SenderConfig) -> Link {
+    link_with(
+        endpoint,
+        sender_config,
+        ReceiverConfig::new(support::endpoint(&format!("{name}-out"))),
+    )
+}
+
+fn link_with(endpoint: &local::Endpoint, sender_config: SenderConfig, receiver_config: ReceiverConfig) -> Link {
+    let (media_a, media_b) = support::link_pair();
+    let (control_a, control_b) = support::link_pair();
     let stop = Arc::new(AtomicBool::new(false));
-    let source = local::connect(endpoint).unwrap().into_stream();
     let sender = {
+        let endpoint = endpoint.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || sender::run(source, media_a, control_a, sender_config, stop))
+        std::thread::spawn(move || sender::run(&endpoint, media_a, control_a, sender_config, stop))
     };
-    receiver_config.publish = dir.join("republished.sock");
     let (ready_tx, ready_rx) = mpsc::channel();
     let receiver = {
         let stop = stop.clone();
@@ -63,7 +69,7 @@ fn link(endpoint: &local::Endpoint, dir: &Path, sender_config: SenderConfig, mut
                 control_b,
                 receiver_config,
                 stop,
-                Box::new(move |path| ready_tx.send(path.to_path_buf()).unwrap()),
+                Box::new(move |endpoint| ready_tx.send(endpoint.clone()).unwrap()),
             )
         })
     };
@@ -79,8 +85,8 @@ fn link(endpoint: &local::Endpoint, dir: &Path, sender_config: SenderConfig, mut
 }
 
 /// Attaches to a CPU publication's video track, as any viewer does.
-fn view(path: &Path) -> (CpuSetupClient, ArenaConsumer) {
-    let offered = handshake::connect(UnixStream::connect(path).unwrap()).unwrap();
+fn view(endpoint: &local::Endpoint) -> (CpuSetupClient, ArenaConsumer) {
+    let offered = handshake::connect(local::connect(endpoint).unwrap().into_stream()).unwrap();
     let video = offered.offer().tracks.iter().find(|t| t.kind == handshake::Kind::Video).unwrap().id;
     let connected = offered
         .select(
@@ -144,20 +150,12 @@ fn watch(consumer: &mut ArenaConsumer, size: impl Fn(u64) -> (u32, u32), want: u
     seen
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jsn-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn loopback(name: &str, offer_444: bool, chroma: Chroma) {
     let (width, height) = (640, 360);
     let (source, endpoint) = support::start(name, width, height);
-    let dir = temp_dir(name);
     let mut sender_config = SenderConfig::default();
     sender_config.encoder.offer_444 = offer_444;
-    let link = link(&endpoint, &dir, sender_config, ReceiverConfig::new(PathBuf::new()));
+    let link = link(&endpoint, name, sender_config);
 
     let (setup, mut consumer) = view(&link.published);
     let seen = watch(&mut consumer, |_| (width, height), 30, Duration::from_secs(30));
@@ -171,12 +169,11 @@ fn loopback(name: &str, offer_444: bool, chroma: Chroma) {
     let decision = received.decision.as_ref().unwrap();
     assert_eq!((decision.codec, decision.chroma), (Codec::Vp9, chroma));
     assert_eq!(sent.decision.as_ref().unwrap().chroma, chroma);
-    assert!(received.frames_published >= 30, "{received:?}");
+    assert!(received.frames_republished >= 30, "{received:?}");
     assert_eq!(received.decode_errors, 0);
     assert!(received.clock.is_some(), "a clock pong was answered");
-    assert!(!link.published.exists(), "the receiver unlinks its source");
+    assert!(local::connect(&link.published).is_err(), "the receiver withdraws its source");
     source.stop().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -202,8 +199,7 @@ fn a_size_change_crosses_the_link() {
     };
     let size = |sequence| if sequence >= 40 { (480, 256) } else { (320, 192) };
     let (source, endpoint) = support::start_with("loopresize", synthetic);
-    let dir = temp_dir("loopresize");
-    let link = link(&endpoint, &dir, SenderConfig::default(), ReceiverConfig::new(PathBuf::new()));
+    let link = link(&endpoint, "loopresize", SenderConfig::default());
     let (mut setup, mut consumer) = view(&link.published);
     let started = Instant::now();
     let mut seen_large = false;
@@ -242,7 +238,6 @@ fn a_size_change_crosses_the_link() {
     assert!(sent.keyframes >= 2 && received.configurations >= 2, "{sent:?} {received:?}");
     assert_eq!(received.decode_errors, 0);
     source.stop().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Measures a 1280x720 synthetic at 60 frames a second through the link.
@@ -253,8 +248,7 @@ fn a_size_change_crosses_the_link() {
 fn loopback_1280x720_numbers() {
     let (width, height) = (1280, 720);
     let (source, endpoint) = support::start("loop720", width, height);
-    let dir = temp_dir("loop720");
-    let link = link(&endpoint, &dir, SenderConfig::default(), ReceiverConfig::new(PathBuf::new()));
+    let link = link(&endpoint, "loop720", SenderConfig::default());
     let (setup, mut consumer) = view(&link.published);
     let _warmup = watch(&mut consumer, |_| (width, height), 10, Duration::from_secs(30));
     let started = Instant::now();
@@ -276,10 +270,9 @@ fn loopback_1280x720_numbers() {
         sent.bytes_sent as f64 / sent.frames_sent.max(1) as f64,
         sent.keyframes,
         sent.frames_dropped_at_sender,
-        received.frames_published,
+        received.frames_republished,
         received.frames_skipped,
         seen.worst_diff,
     );
     source.stop().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }

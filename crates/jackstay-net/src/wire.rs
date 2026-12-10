@@ -444,11 +444,11 @@ pub struct CodecConfig {
 /// Compares a peer's hello token with the expected one in time that does
 /// not depend on where they differ.
 ///
-/// The token is a shared secret checked by both halves; it is not
-/// authentication of the transport. Each half sends its hello, token
-/// included, before checking the peer's (the sending half speaks first), so
-/// the link itself must reach the intended peer: a forwarded Unix socket, or
-/// TCP on loopback or a trusted network.
+/// The token is a shared secret checked by both halves, for links that
+/// already run inside a tunnel (SSH, Tender); it is not authentication of
+/// the transport. Each half sends its hello, token included, before checking
+/// the peer's (the sending half speaks first), so the link itself must reach
+/// the intended peer.
 #[must_use]
 pub fn token_matches(expected: &str, got: &str) -> bool {
     let (a, b) = (expected.as_bytes(), got.as_bytes());
@@ -457,6 +457,33 @@ pub fn token_matches(expected: &str, got: &str) -> bool {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
     diff == 0
+}
+
+/// Swaps hellos on a link's control stream and checks the peer's token. The
+/// sending half writes first and the receiving half reads first (`first`
+/// says which this is). The peer gets [`crate::link::HELLO_TIMEOUT`] to
+/// answer, so a silent peer cannot hold a listener.
+pub fn exchange_hello(control: &mut crate::link::Socket, mine: &Hello, first: bool) -> Result<Hello, crate::link::Error> {
+    use crate::link::Error;
+    let send = |control: &mut crate::link::Socket| json_message(Kind::Hello, 0, mine)?.write_to(control);
+    if first {
+        send(control)?;
+    }
+    control.set_read_timeout(Some(crate::link::HELLO_TIMEOUT))?;
+    let peer = Message::read_from(control);
+    control.set_read_timeout(None)?;
+    let peer = peer?.ok_or(Error::NoHello)?;
+    if peer.header.kind != Kind::Hello {
+        return Err(Error::BadHello(peer.header.kind));
+    }
+    let peer: Hello = json_body(&peer)?;
+    if !token_matches(&mine.token, &peer.token) {
+        return Err(Error::Token);
+    }
+    if !first {
+        send(control)?;
+    }
+    Ok(peer)
 }
 
 pub type TargetMsg = Target;

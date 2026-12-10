@@ -1,7 +1,7 @@
-//! The byte streams a link runs over. The host opens them (a forwarded Unix
-//! socket, a TCP connection) and hands them in; the halves only read, write,
-//! clone a handle for a second thread, and shut them down to wake a blocked
-//! reader when stopping.
+//! The byte streams a link runs over, and the error both halves report.
+//! The host opens the streams (a forwarded Unix socket, a TCP connection)
+//! and hands them in; the halves only read, write, clone a handle for a
+//! second thread, and shut them down to wake a blocked reader when stopping.
 
 use std::{
     io::{self, Read, Write},
@@ -14,33 +14,41 @@ use std::{
 
 /// How long a peer has to open the media connection after control.
 pub const SECOND_CONNECTION: Duration = Duration::from_secs(10);
+/// How long a peer has to send its hello once the link is open.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub trait LinkStream: Read + Write + Send + Sized + 'static {
-    /// Another handle on the same stream.
-    fn try_clone_link(&self) -> io::Result<Self>;
-    /// Ends both directions, waking any thread blocked on the stream.
-    fn shutdown_link(&self);
+/// Why a half's run ended in failure.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    #[error("wire: {0}")]
+    Wire(#[from] crate::wire::WireError),
+    #[error("link closed before the peer's hello")]
+    NoHello,
+    #[error("peer sent {0:?} where a hello was expected")]
+    BadHello(crate::wire::Kind),
+    #[error("peer token does not match the export grant")]
+    Token,
+    #[error("codec decision: {0}")]
+    Decision(#[from] jackstay_graph::DecisionError),
+    #[error("decided on {0:?}, which this half cannot handle")]
+    Codec(jackstay_graph::Codec),
+    #[error("peer configured {got:?} but the decision was {want:?}")]
+    Mismatch {
+        got: (jackstay_graph::Codec, jackstay_graph::Chroma),
+        want: (jackstay_graph::Codec, jackstay_graph::Chroma),
+    },
+    #[error("{width}x{height} is not a size this receiver republishes")]
+    Size { width: u32, height: u32 },
+    #[error("source: {0}")]
+    Source(String),
+    #[cfg(feature = "vp9")]
+    #[error("vp9: {0}")]
+    Vp9(#[from] crate::vp9::Vp9Error),
 }
 
-impl LinkStream for UnixStream {
-    fn try_clone_link(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-    fn shutdown_link(&self) {
-        let _ = self.shutdown(Shutdown::Both);
-    }
-}
-
-impl LinkStream for TcpStream {
-    fn try_clone_link(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-    fn shutdown_link(&self) {
-        let _ = self.shutdown(Shutdown::Both);
-    }
-}
-
-/// A link stream of either kind, for hosts that take the address at run time.
+/// One of a link's two byte streams: a Unix socket or a TCP connection.
 #[derive(Debug)]
 pub enum Socket {
     Unix(UnixStream),
@@ -71,17 +79,27 @@ impl Write for Socket {
     }
 }
 
-impl LinkStream for Socket {
-    fn try_clone_link(&self) -> io::Result<Self> {
+impl Socket {
+    /// Another handle on the same stream, for a second thread.
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Unix(s) => Self::Unix(s.try_clone()?),
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
         })
     }
-    fn shutdown_link(&self) {
+
+    /// Ends both directions, waking any thread blocked on the stream.
+    pub fn shutdown(&self) {
+        let _ = match self {
+            Self::Unix(s) => s.shutdown(Shutdown::Both),
+            Self::Tcp(s) => s.shutdown(Shutdown::Both),
+        };
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Unix(s) => s.shutdown_link(),
-            Self::Tcp(s) => s.shutdown_link(),
+            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Tcp(s) => s.set_read_timeout(timeout),
         }
     }
 }
@@ -317,16 +335,16 @@ mod tests {
     }
 
     #[test]
-    fn tcp_streams_are_links_too() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fn shutting_a_socket_wakes_its_other_handles() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (b, _) = listener.accept().unwrap();
-        let mut b2 = b.try_clone_link().unwrap();
+        let b = Socket::Tcp(listener.accept().unwrap().0);
+        let mut b2 = b.try_clone().unwrap();
         a.write_all(b"hi").unwrap();
         let mut buf = [0; 2];
         b2.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hi");
-        b.shutdown_link();
+        b.shutdown();
         assert_eq!(b2.read(&mut buf).unwrap(), 0);
     }
 }

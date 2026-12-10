@@ -9,8 +9,9 @@
 //! It holds the platform-neutral pieces moved from Porthole's
 //! `jackstay-bridge`: the link framing in [`wire`], clock mapping in
 //! [`clock`] and the input relay in [`input_relay`]. With the `vp9` feature it
-//! adds VP9 in software (`vp9`) and the sending half for CPU publications
-//! (`sender`). The receiver arrives in a later step of
+//! adds VP9 in software (`vp9`), the sending half for CPU publications
+//! (`sender`) and the receiving half that republishes a CPU source
+//! (`receiver`, `republish`). Input over the link arrives in a later step of
 //! flotilla-org/jackstay#140.
 
 pub mod clock;
@@ -25,6 +26,10 @@ pub mod wire;
 pub mod input_relay;
 #[cfg(unix)]
 pub mod link;
+#[cfg(all(unix, feature = "vp9"))]
+pub mod receiver;
+#[cfg(all(unix, feature = "vp9"))]
+pub mod republish;
 #[cfg(all(unix, any(test, feature = "vp9")))]
 mod scope;
 #[cfg(all(unix, feature = "vp9"))]

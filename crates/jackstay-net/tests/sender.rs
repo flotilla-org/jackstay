@@ -13,12 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jackstay::{
-    acquisition::arena::{ArenaConfig, FrameDescriptor},
-    input::{Config, Operation, Outcome, Work},
-    local::{self, Endpoint, Scope, Transport},
-    model::PixelFormat,
-};
+use jackstay::local;
 use jackstay_graph::{Chroma, ChromaPolicy, Codec};
 use jackstay_net::{
     convert::Rgb,
@@ -26,91 +21,14 @@ use jackstay_net::{
     vp9::{self, Decoder, EncoderConfig},
     wire::{self, ClockPing, ClockPong, CodecConfig, FrameBody, Hello, Kind, Message, Op, Role, flags},
 };
-use jackstay_producer::{Builder, Frame, Producer};
+use support::{mean_abs_diff, pattern};
 
-/// Colour bars with a white block whose column follows the sequence.
-fn pattern(width: u32, height: u32, sequence: u64) -> Vec<u8> {
-    let block_x = (sequence as u32 * 16) % (width - 32);
-    let mut px = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let bar = (x * 4 / width) as u8;
-            let block = (block_x..block_x + 32).contains(&x) && (32..64).contains(&y);
-            let (r, g, b) = if block {
-                (250, 250, 250)
-            } else {
-                (bar * 60, 200 - bar * 40, 40 + bar * 50)
-            };
-            px.extend_from_slice(&[b, g, r, 255]);
-        }
-    }
-    px
-}
-
-struct Synthetic {
-    width: u32,
-    height: u32,
-    next: u64,
-    last: Option<Instant>,
-}
-
-impl Producer for Synthetic {
-    fn frame(&mut self) -> Option<Frame> {
-        if self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(16)) {
-            return None;
-        }
-        self.last = Some(Instant::now());
-        self.next += 1;
-        Some(Frame {
-            descriptor: FrameDescriptor {
-                sequence: self.next,
-                width: self.width,
-                height: self.height,
-                stride: self.width * 4,
-                pixel_format: PixelFormat::Bgra8Unorm as u32,
-                ..Default::default()
-            },
-            bytes: pattern(self.width, self.height, self.next),
-        })
-    }
-    fn execute(&mut self, work: Work) -> Outcome {
-        match work.operation {
-            Operation::Cleanup { .. } => Outcome::Executed,
-            Operation::Event(_) => Outcome::Unsupported,
-        }
-    }
-}
-
-fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
-    let sum: u64 = a.iter().zip(b).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
-    sum as f64 / a.len() as f64
-}
+mod support;
 
 #[test]
 fn sends_decodable_vp9_and_answers_control() {
     let (width, height) = (320, 192);
-    let endpoint = Endpoint::new(Scope::User, &format!("jsn-sender-{}", std::process::id()), Transport::LocalStream).unwrap();
-    let source = Builder::new(
-        endpoint.clone(),
-        ArenaConfig {
-            resource_capacity: 6,
-            retained_history: 2,
-            producer_reserve: 1,
-            payload_capacity: (width * height * 4) as usize,
-            memory_budget: 64 << 20,
-            max_incarnations: 4,
-            drain_timeout: Duration::from_secs(5),
-        },
-        Config::default(),
-        Synthetic {
-            width,
-            height,
-            next: 0,
-            last: None,
-        },
-    )
-    .start()
-    .unwrap();
+    let (source, endpoint) = support::start("sender", width, height);
 
     let (media, mut far_media) = UnixStream::pair().unwrap();
     let (control, mut far_control) = UnixStream::pair().unwrap();

@@ -30,28 +30,12 @@ mod scope;
 #[cfg(all(unix, feature = "vp9"))]
 pub mod sender;
 
-/// Monotonic nanoseconds on this host, in the clock domain Jackstay's macOS
-/// producers stamp (`mach_absolute_time`, which is also CoreMedia's host clock).
-/// On other platforms a monotonic clock with an arbitrary epoch.
+/// Monotonic nanoseconds on this host, in Jackstay's host-time domain: the
+/// clock publications stamp their frames with ([`jackstay::model::host_time_ns`],
+/// `mach_absolute_time` on macOS, which is also CoreMedia's host clock, and
+/// `CLOCK_MONOTONIC` on Linux). Clock pings must read this clock, or the
+/// mapped timestamps land in the wrong domain.
 #[must_use]
 pub fn host_now_ns() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        // CLOCK_UPTIME_RAW is mach_absolute_time in nanoseconds, the clock
-        // CoreMedia's host clock and ScreenCaptureKit timestamps are on.
-        // SAFETY: plain libc call with a valid out-pointer.
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
-        u64::try_from(ts.tv_sec)
-            .unwrap_or(0)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(u64::try_from(ts.tv_nsec).unwrap_or(0))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        use std::sync::OnceLock;
-        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-        let epoch = *EPOCH.get_or_init(std::time::Instant::now);
-        u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
+    jackstay::model::host_time_ns()
 }

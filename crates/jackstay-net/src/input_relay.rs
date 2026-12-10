@@ -153,7 +153,12 @@ impl InputRelay {
         let id = message.header.stream_id;
         if message.header.flags & flags::INPUT_OPEN != 0 {
             let mut pending = self.pending.lock().expect("relay pending poisoned");
-            if self.target.is_none() || pending.contains_key(&id) || self.is_open(id) || !self.has_room(&pending) {
+            // A second open for a live id is the peer's mistake; closing it
+            // would also close the stream already using the id, so drop it.
+            if pending.contains_key(&id) || self.is_open(id) {
+                return;
+            }
+            if self.target.is_none() || !self.has_room(&pending) {
                 drop(pending);
                 let _ = self.send(id, flags::INPUT_CLOSE, Vec::new());
                 return;
@@ -213,7 +218,9 @@ impl InputRelay {
         self.streams.lock().expect("relay streams poisoned").contains_key(&id)
     }
 
-    /// Shuts every local stream; pump threads then end on their own.
+    /// Shuts every local stream; pump threads then end on their own. Openers
+    /// still connecting are waited for, so a connector stuck in a handshake
+    /// delays this by up to its own deadline.
     pub fn shutdown(&self) {
         for p in self.pending.lock().expect("relay pending poisoned").values_mut() {
             p.closed = true;
@@ -459,6 +466,35 @@ mod tests {
         assert_eq!((close.header.stream_id, close.header.flags), (7, flags::INPUT_CLOSE));
         relay.shutdown();
         assert!(!relay.is_open(7));
+    }
+
+    /// A repeated open for a live stream is dropped: it neither closes the
+    /// stream nor reaches it.
+    #[test]
+    fn a_repeated_open_leaves_the_live_stream_alone() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (link_near, mut link_far) = UnixStream::pair().unwrap();
+        let (executor_near, mut executor) = UnixStream::pair().unwrap();
+        let slot = Mutex::new(Some(executor_near));
+        let connector: Connector = Box::new(move || slot.lock().unwrap().take().ok_or_else(|| std::io::Error::other("used")));
+        let relay = InputRelay::with_connector(Arc::new(Mutex::new(link_near)), Some(connector), stop.clone());
+        relay.on_message(&input(3, flags::INPUT_OPEN, b"one "));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !relay.is_open(3) {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        relay.on_message(&input(3, flags::INPUT_OPEN, b"dup "));
+        relay.on_message(&input(3, 0, b"two"));
+        let mut got = vec![0; 7];
+        executor.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        executor.read_exact(&mut got).unwrap();
+        assert_eq!(got, b"one two");
+        assert!(relay.is_open(3));
+        link_far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert!(Message::read_from(&mut link_far).is_err(), "nothing was closed on the link");
+        stop.store(true, Ordering::Relaxed);
+        relay.shutdown();
     }
 
     /// A slow open does not hold up the caller, and bytes sent while it

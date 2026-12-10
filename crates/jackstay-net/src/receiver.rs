@@ -31,7 +31,7 @@ use crate::{
     clock::{ClockEstimator, Estimate, Sample},
     convert::Rgb,
     link::LinkStream,
-    republish::{Publication, PublishError},
+    republish::{self, Publication, PublishError},
     scope::Scope,
     vp9::{self, Decoder},
     wire::{self, CodecConfig, FrameBody, Hello, Kind, Message, Op, Role, flags},
@@ -311,7 +311,11 @@ pub fn run<S: LinkStream>(
                     report.ended = "stopped (control link or interrupt)".into();
                     return Ok(());
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // Keep the report: what arrived before the failure counts.
+                    report.ended = format!("media link failed: {e}");
+                    return Ok(());
+                }
             };
             report.bytes_received += (message.body.len() + wire::HEADER_LEN) as u64;
             match message.header.kind {
@@ -323,6 +327,7 @@ pub fn run<S: LinkStream>(
                             want: (decision.codec, decision.chroma),
                         });
                     }
+                    republish::frame_bytes(cfg.width, cfg.height)?;
                     report.configurations += 1;
                     // A later configuration with another size needs nothing
                     // here: the decoder follows the stream, and publishing a
@@ -361,22 +366,35 @@ pub fn run<S: LinkStream>(
                     }
                     if publication.lock().expect("publication poisoned").is_none() {
                         // A sender always configures before its first
-                        // keyframe; a frame without one has nothing to decode with.
+                        // keyframe; a frame without one has nothing to decode
+                        // with, so this is still a wait for a keyframe.
+                        if !requested {
+                            request_keyframe(&mut report);
+                            requested = true;
+                        }
+                        waiting_for_keyframe = true;
                         report.frames_skipped += 1;
                         continue;
                     }
                     let body = FrameBody::decode(&message.body)?;
-                    for op in body.ops {
+                    let ops = body.ops.len();
+                    for (i, op) in body.ops.into_iter().enumerate() {
                         let Op::Video { access_unit, .. } = op;
+                        // A bad op ends the frame: wait for a keyframe, and
+                        // count the ops it leaves behind as skipped.
+                        let mut resync = |e: &dyn std::fmt::Display, report: &mut ReceiverReport| {
+                            report.decode_errors += 1;
+                            report.frames_skipped += (ops - i - 1) as u64;
+                            eprintln!("jackstay-net receiver: {e}");
+                            waiting_for_keyframe = true;
+                            requested = true;
+                            request_keyframe(report);
+                        };
                         let decoded = match decoder.decode(&access_unit, Rgb::Bgra, &mut pixels) {
                             Ok(Some(decoded)) => decoded,
                             Ok(None) => continue,
                             Err(e) => {
-                                report.decode_errors += 1;
-                                eprintln!("jackstay-net receiver: {e}");
-                                waiting_for_keyframe = true;
-                                requested = true;
-                                request_keyframe(&mut report);
+                                resync(&e, &mut report);
                                 break;
                             }
                         };
@@ -388,9 +406,16 @@ pub fn run<S: LinkStream>(
                             .map_or_else(crate::host_now_ns, |e| e.local_from_remote(body.descriptor.timestamp_ns));
                         let mut slot = publication.lock().expect("publication poisoned");
                         let p = slot.as_mut().expect("bound before any decode");
-                        match p.publish(&pixels, decoded.width, decoded.height, body.descriptor.sequence, timestamp)? {
-                            PublishOutcome::Published { .. } => report.frames_published += 1,
-                            PublishOutcome::Dropped => report.frames_dropped_by_arena += 1,
+                        match p.publish(&pixels, decoded.width, decoded.height, body.descriptor.sequence, timestamp) {
+                            Ok(PublishOutcome::Published { .. }) => report.frames_published += 1,
+                            Ok(PublishOutcome::Dropped) => report.frames_dropped_by_arena += 1,
+                            // A decoded size this side will not publish
+                            // rejects the frame, like a decode error.
+                            Err(e @ (PublishError::Size { .. } | PublishError::Short { .. })) => {
+                                resync(&e, &mut report);
+                                break;
+                            }
+                            Err(e) => return Err(e.into()),
                         }
                     }
                 }

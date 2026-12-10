@@ -37,6 +37,10 @@ pub enum PublishError {
     Bind { path: PathBuf, source: std::io::Error },
     #[error("arena: {0}")]
     Arena(String),
+    #[error("{width}x{height} is not a publishable size")]
+    Size { width: u32, height: u32 },
+    #[error("a {width}x{height} frame needs {need} bytes; {have} given")]
+    Short { width: u32, height: u32, need: usize, have: usize },
 }
 
 fn arena<E: std::fmt::Display>(e: E) -> PublishError {
@@ -65,7 +69,7 @@ impl Publication {
     /// accepting consumers. Fails if `path` exists. `source` is the label the
     /// offer carries.
     pub fn bind(path: &Path, source: &str, arena_config: &ArenaConfig, width: u32, height: u32) -> Result<Self, PublishError> {
-        let payload = frame_bytes(width, height);
+        let payload = frame_bytes(width, height)?;
         let producer = Arc::new(Mutex::new(
             ArenaProducer::new(ArenaConfig {
                 payload_capacity: payload,
@@ -131,7 +135,15 @@ impl Publication {
         sequence: u64,
         timestamp_ns: u64,
     ) -> Result<PublishOutcome, PublishError> {
-        let bytes = frame_bytes(width, height);
+        let bytes = frame_bytes(width, height)?;
+        if pixels.len() < bytes {
+            return Err(PublishError::Short {
+                width,
+                height,
+                need: bytes,
+                have: pixels.len(),
+            });
+        }
         if bytes != self.installed && self.pending != Some(bytes) {
             let mut producer = self.producer.lock().expect("producer poisoned");
             match producer.reconfigure_cpu(bytes).map_err(arena)? {
@@ -237,8 +249,21 @@ impl Drop for Publication {
     }
 }
 
-fn frame_bytes(width: u32, height: u32) -> usize {
-    width as usize * 4 * height as usize
+/// The largest width or height republished; VP9 allows 65536, but a frame
+/// that size would be 16 GiB of BGRA.
+pub const MAX_DIMENSION: u32 = 16384;
+
+/// Bytes in a `width` x `height` BGRA frame, refusing an empty or oversized
+/// one. Sizes come from the peer, so nothing here may overflow.
+pub fn frame_bytes(width: u32, height: u32) -> Result<usize, PublishError> {
+    let size = PublishError::Size { width, height };
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(size);
+    }
+    (width as usize)
+        .checked_mul(4)
+        .and_then(|row| row.checked_mul(height as usize))
+        .ok_or(size)
 }
 
 fn accept_loop(listener: UnixListener, offer: Offer, producer: Producer, connections: Connections, stop: Arc<AtomicBool>) {
@@ -280,6 +305,20 @@ fn accept_loop(listener: UnixListener, offer: Offer, producer: Producer, connect
                 eprintln!("jackstay-net publication: accept: {e}");
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_sizes_are_checked() {
+        assert_eq!(frame_bytes(1280, 720).unwrap(), 1280 * 720 * 4);
+        assert_eq!(frame_bytes(MAX_DIMENSION, MAX_DIMENSION).unwrap(), 16384 * 16384 * 4);
+        for (w, h) in [(0, 720), (1280, 0), (MAX_DIMENSION + 1, 1), (1, u32::MAX)] {
+            assert!(matches!(frame_bytes(w, h), Err(PublishError::Size { .. })), "{w}x{h}");
         }
     }
 }

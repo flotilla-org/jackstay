@@ -1,23 +1,26 @@
 //! The receiver against a sender played by hand, to steer it into the cases
 //! a well-behaved sender rarely produces: a frame before any configuration,
-//! a sequence gap, and an undecodable frame. Each wait for a keyframe sends
+//! a sequence gap, an undecodable frame, an absurd size and a broken link. Each wait for a keyframe sends
 //! one request, and decoding resumes at the next keyframe.
 #![cfg(all(unix, feature = "vp9"))]
 
 use std::{
+    io::Write,
     os::unix::net::UnixStream,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    thread::JoinHandle,
     time::Duration,
 };
 
 use jackstay::{acquisition::arena::FrameDescriptor, model::PixelFormat};
 use jackstay_graph::{Chroma, ChromaPolicy, Codec};
 use jackstay_net::{
-    receiver::{self, ReceiverConfig},
+    receiver::{self, ReceiverConfig, ReceiverReport},
     vp9::{self, Encoder, EncoderConfig},
     wire::{self, CodecConfig, FrameBody, Hello, Kind, Message, Op, Rect, Role, flags},
 };
@@ -79,55 +82,92 @@ fn config() -> Message {
     .unwrap()
 }
 
-#[test]
-fn gaps_and_bad_frames_each_ask_for_one_keyframe() {
-    let dir = std::env::temp_dir().join(format!("jsn-recv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let (media, mut far_media) = UnixStream::pair().unwrap();
-    let (control, mut far_control) = UnixStream::pair().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let receiver = {
-        let stop = stop.clone();
-        let config = ReceiverConfig::new(dir.join("r.sock"));
-        std::thread::spawn(move || receiver::run(media, control, config, stop, Box::new(|_| {})))
-    };
+/// A receiver on socket pairs, with the far ends played by the test.
+struct Harness {
+    dir: PathBuf,
+    far_media: UnixStream,
+    requests: mpsc::Receiver<()>,
+    receiver: JoinHandle<Result<ReceiverReport, receiver::ReceiverError>>,
+    control_reader: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
 
-    // Our hello first, as a sender's; then the receiver's, the target and pings.
-    wire::json_message(
-        Kind::Hello,
-        0,
-        &Hello {
-            role: Role::Egress,
-            protocol_version: wire::VERSION,
-            capabilities: vp9::capabilities(&EncoderConfig::default()),
-            chroma_policy: ChromaPolicy::Prefer444,
-            token: String::new(),
-        },
-    )
-    .unwrap()
-    .write_to(&mut far_control)
-    .unwrap();
-    let hello = Message::read_from(&mut far_control).unwrap().unwrap();
-    assert_eq!(wire::json_body::<Hello>(&hello).unwrap().role, Role::Ingress);
-    let (requests_tx, requests) = mpsc::channel();
-    let control_reader = std::thread::spawn(move || {
-        while let Ok(Some(m)) = Message::read_from(&mut far_control) {
-            if m.header.kind == Kind::KeyframeRequest {
-                requests_tx.send(()).unwrap();
+impl Harness {
+    fn start(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("jsn-recv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (media, far_media) = UnixStream::pair().unwrap();
+        let (control, mut far_control) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let receiver = {
+            let stop = stop.clone();
+            let config = ReceiverConfig::new(dir.join("r.sock"));
+            std::thread::spawn(move || receiver::run(media, control, config, stop, Box::new(|_| {})))
+        };
+
+        // Our hello first, as a sender's; then the receiver's, the target and pings.
+        wire::json_message(
+            Kind::Hello,
+            0,
+            &Hello {
+                role: Role::Egress,
+                protocol_version: wire::VERSION,
+                capabilities: vp9::capabilities(&EncoderConfig::default()),
+                chroma_policy: ChromaPolicy::Prefer444,
+                token: String::new(),
+            },
+        )
+        .unwrap()
+        .write_to(&mut far_control)
+        .unwrap();
+        let hello = Message::read_from(&mut far_control).unwrap().unwrap();
+        assert_eq!(wire::json_body::<Hello>(&hello).unwrap().role, Role::Ingress);
+        let (requests_tx, requests) = mpsc::channel();
+        let control_reader = std::thread::spawn(move || {
+            while let Ok(Some(m)) = Message::read_from(&mut far_control) {
+                if m.header.kind == Kind::KeyframeRequest {
+                    requests_tx.send(()).unwrap();
+                }
             }
+        });
+        Self {
+            dir,
+            far_media,
+            requests,
+            receiver,
+            control_reader,
+            stop,
         }
-    });
-    let expect_requests = |n: usize| {
+    }
+
+    fn send(&mut self, message: &Message) {
+        message.write_to(&mut self.far_media).unwrap();
+    }
+
+    fn expect_requests(&self, n: usize) {
         let mut got = 0;
-        while requests.recv_timeout(Duration::from_millis(300)).is_ok() {
+        while self.requests.recv_timeout(Duration::from_millis(300)).is_ok() {
             got += 1;
         }
         assert_eq!(got, n, "keyframe requests");
-    };
+    }
 
+    /// Closes the media link and returns the run's result.
+    fn finish(self) -> Result<ReceiverReport, receiver::ReceiverError> {
+        drop(self.far_media);
+        let result = self.receiver.join().unwrap();
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.control_reader.join();
+        assert!(!self.dir.join("r.sock").exists());
+        let _ = std::fs::remove_dir_all(&self.dir);
+        result
+    }
+}
+
+fn encoder() -> impl FnMut(u64, bool) -> Message {
     let mut encoder = Encoder::new(W, H, Chroma::Subsampled, &EncoderConfig::default()).unwrap();
-    let mut encode = |seq: u64, key: bool| {
+    move |seq: u64, key: bool| {
         let px = pattern(W, H, seq);
         let p = encoder
             .encode(&px, W * 4, PixelFormat::Bgra8Unorm as u32, (W, H), seq * 16_666_667, key)
@@ -135,43 +175,46 @@ fn gaps_and_bad_frames_each_ask_for_one_keyframe() {
             .remove(0);
         assert_eq!(p.keyframe, key);
         frame(seq, p.data, key)
-    };
+    }
+}
+
+#[test]
+fn gaps_and_bad_frames_each_ask_for_one_keyframe() {
+    let mut h = Harness::start("gaps");
+    let mut encode = encoder();
 
     // A delta before any configuration is skipped and asks for a keyframe.
     let early = encode(1, true);
     let mut early_delta = early.clone();
     early_delta.header.flags = flags::DISCARDABLE;
-    early_delta.write_to(&mut far_media).unwrap();
-    expect_requests(1);
+    h.send(&early_delta);
+    h.expect_requests(1);
 
     // Configure and decode a keyframe and two deltas.
-    config().write_to(&mut far_media).unwrap();
-    encode(2, true).write_to(&mut far_media).unwrap();
-    encode(3, false).write_to(&mut far_media).unwrap();
-    encode(4, false).write_to(&mut far_media).unwrap();
-    expect_requests(0);
+    h.send(&config());
+    h.send(&encode(2, true));
+    h.send(&encode(3, false));
+    h.send(&encode(4, false));
+    h.expect_requests(0);
 
     // Seq 5 never arrives: 6 and 7 are skipped with one request between them.
     let _lost = encode(5, false);
-    encode(6, false).write_to(&mut far_media).unwrap();
-    encode(7, false).write_to(&mut far_media).unwrap();
-    expect_requests(1);
+    h.send(&encode(6, false));
+    h.send(&encode(7, false));
+    h.expect_requests(1);
 
     // The keyframe resumes decoding; then an undecodable frame asks again.
-    config().write_to(&mut far_media).unwrap();
-    encode(8, true).write_to(&mut far_media).unwrap();
-    encode(9, false).write_to(&mut far_media).unwrap();
-    frame(10, vec![0xff; 40], false).write_to(&mut far_media).unwrap();
-    expect_requests(1);
-    encode(11, false).write_to(&mut far_media).unwrap();
-    config().write_to(&mut far_media).unwrap();
-    encode(12, true).write_to(&mut far_media).unwrap();
-    expect_requests(0);
+    h.send(&config());
+    h.send(&encode(8, true));
+    h.send(&encode(9, false));
+    h.send(&frame(10, vec![0xff; 40], false));
+    h.expect_requests(1);
+    h.send(&encode(11, false));
+    h.send(&config());
+    h.send(&encode(12, true));
+    h.expect_requests(0);
 
-    drop(far_media);
-    let report = receiver.join().unwrap().unwrap();
-    stop.store(true, Ordering::Relaxed);
-    let _ = control_reader.join();
+    let report = h.finish().unwrap();
     // Decoded: 2, 3, 4, 8, 9, 12. Skipped: 1 (no configuration), 6, 7, 11.
     assert_eq!(report.frames_received, 11);
     assert_eq!(report.frames_decoded, 6, "{report:?}");
@@ -180,6 +223,56 @@ fn gaps_and_bad_frames_each_ask_for_one_keyframe() {
     assert_eq!(report.decode_errors, 1);
     assert_eq!(report.keyframe_requests, 3);
     assert_eq!(report.ended, "media link closed");
-    assert!(!dir.join("r.sock").exists());
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A keyframe before any configuration cannot be decoded, so the wait for
+/// a keyframe goes on: a delta after the configuration is skipped, not
+/// decoded against nothing, and the one request stands.
+#[test]
+fn a_keyframe_before_the_configuration_keeps_the_wait() {
+    let mut h = Harness::start("keyfirst");
+    let mut encode = encoder();
+    h.send(&encode(1, true));
+    h.expect_requests(1);
+    // Configured now, but the delta still has no keyframe to follow.
+    h.send(&config());
+    h.send(&encode(2, false));
+    h.send(&config());
+    h.send(&encode(3, true));
+    h.send(&encode(4, false));
+    h.expect_requests(0);
+    let report = h.finish().unwrap();
+    assert_eq!(report.frames_skipped, 2, "{report:?}");
+    assert_eq!(report.frames_decoded, 2, "{report:?}");
+    assert_eq!(report.decode_errors, 0, "{report:?}");
+    assert_eq!(report.keyframe_requests, 1);
+}
+
+/// A configuration the receiver will not publish ends the run with an
+/// error rather than an overflow or an outsized arena.
+#[test]
+fn an_oversized_configuration_is_refused() {
+    let mut h = Harness::start("huge");
+    let mut huge = config();
+    let mut cfg: CodecConfig = wire::json_body(&huge).unwrap();
+    cfg.width = u32::MAX;
+    cfg.height = u32::MAX;
+    huge = wire::json_message(Kind::CodecConfig, 0, &cfg).unwrap();
+    h.send(&huge);
+    let err = h.finish().unwrap_err();
+    assert!(err.to_string().contains("not a publishable size"), "{err}");
+}
+
+/// A media link that fails mid-stream still yields the report so far.
+#[test]
+fn a_failed_media_link_keeps_the_report() {
+    let mut h = Harness::start("broken");
+    let mut encode = encoder();
+    h.send(&config());
+    h.send(&encode(1, true));
+    h.expect_requests(0);
+    h.far_media.write_all(&[0xab; wire::HEADER_LEN]).unwrap();
+    let report = h.finish().unwrap();
+    assert_eq!(report.frames_decoded, 1, "{report:?}");
+    assert!(report.ended.starts_with("media link failed"), "{report:?}");
 }

@@ -103,8 +103,9 @@ struct Seen {
     worst_diff: f64,
 }
 
-/// Reads `want` frames from the republished source and checks each.
-fn watch(consumer: &mut ArenaConsumer, width: u32, height: u32, want: u64, timeout: Duration) -> Seen {
+/// Reads `want` frames from the republished source and checks each against
+/// the size `size` gives for its sequence.
+fn watch(consumer: &mut ArenaConsumer, size: impl Fn(u64) -> (u32, u32), want: u64, timeout: Duration) -> Seen {
     let cancellation = Cancellation::new().unwrap();
     let mut seen = Seen {
         frames: 0,
@@ -118,7 +119,8 @@ fn watch(consumer: &mut ArenaConsumer, width: u32, height: u32, want: u64, timeo
         if let AcquireOutcome::Frame(lease) = consumer.acquire_latest(last_cursor).unwrap() {
             let d = *lease.descriptor();
             last_cursor = d.cursor;
-            assert_eq!((d.width, d.height, d.stride), (width, height, width * 4));
+            let (width, height) = size(d.sequence);
+            assert_eq!((d.width, d.height, d.stride), (width, height, width * 4), "sequence {}", d.sequence);
             assert_eq!(d.pixel_format, PixelFormat::Bgra8Unorm as u32);
             assert!(d.sequence > last_sequence, "the source's sequence is kept, in order");
             last_sequence = d.sequence;
@@ -158,7 +160,7 @@ fn loopback(name: &str, offer_444: bool, chroma: Chroma) {
     let link = link(&endpoint, &dir, sender_config, ReceiverConfig::new(PathBuf::new()));
 
     let (setup, mut consumer) = view(&link.published);
-    let seen = watch(&mut consumer, width, height, 30, Duration::from_secs(30));
+    let seen = watch(&mut consumer, |_| (width, height), 30, Duration::from_secs(30));
     assert_eq!(seen.frames, 30);
     drop(consumer);
     drop(setup);
@@ -187,6 +189,62 @@ fn loopback_444_when_both_ends_offer_it() {
     loopback("loop444", true, Chroma::Full);
 }
 
+/// The source changes size mid-stream: the sender makes a new encoder and
+/// keyframe, and the receiver's arena follows, so the viewer sees both sizes.
+#[test]
+fn a_size_change_crosses_the_link() {
+    let synthetic = support::Synthetic {
+        width: 320,
+        height: 192,
+        next: 0,
+        last: None,
+        resize: Some((40, 480, 256)),
+    };
+    let size = |sequence| if sequence >= 40 { (480, 256) } else { (320, 192) };
+    let (source, endpoint) = support::start_with("loopresize", synthetic);
+    let dir = temp_dir("loopresize");
+    let link = link(&endpoint, &dir, SenderConfig::default(), ReceiverConfig::new(PathBuf::new()));
+    let (mut setup, mut consumer) = view(&link.published);
+    let started = Instant::now();
+    let mut seen_large = false;
+    let mut last_cursor = 0;
+    let mut cancellation = None;
+    while !seen_large {
+        assert!(started.elapsed() < Duration::from_secs(30), "the new size never arrived");
+        let before = consumer.events();
+        match consumer.acquire_latest(last_cursor).unwrap() {
+            AcquireOutcome::Frame(lease) => {
+                let d = *lease.descriptor();
+                last_cursor = d.cursor;
+                assert_eq!((d.width, d.height), size(d.sequence), "sequence {}", d.sequence);
+                let diff = mean_abs_diff(lease.bytes(), &pattern(d.width, d.height, d.sequence));
+                assert!(diff < 8.0, "sequence {}: mean abs diff {diff}", d.sequence);
+                seen_large = d.width == 480;
+            }
+            AcquireOutcome::Reconfiguration => {
+                consumer.relinquish_configuration();
+                setup.install_configuration(&mut consumer).unwrap();
+            }
+            _ => {
+                let c = cancellation.get_or_insert_with(|| Cancellation::new().unwrap());
+                let _ = consumer
+                    .wait(before, WaitInterest::ALL, c, Some(Duration::from_millis(50)))
+                    .unwrap();
+            }
+        }
+    }
+    drop(consumer);
+    drop(setup);
+    link.stop.store(true, Ordering::Relaxed);
+    let sent = link.sender.join().unwrap().unwrap();
+    let received = link.receiver.join().unwrap().unwrap();
+    assert_eq!(sent.reconfigurations, 1, "{sent:?}");
+    assert!(sent.keyframes >= 2 && received.configurations >= 2, "{sent:?} {received:?}");
+    assert_eq!(received.decode_errors, 0);
+    source.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Measures a 1280x720 synthetic at 60 frames a second through the link.
 /// Run it optimised: `cargo test -p jackstay-net --features vp9 --release
 /// --test loopback -- --ignored --nocapture`.
@@ -198,9 +256,9 @@ fn loopback_1280x720_numbers() {
     let dir = temp_dir("loop720");
     let link = link(&endpoint, &dir, SenderConfig::default(), ReceiverConfig::new(PathBuf::new()));
     let (setup, mut consumer) = view(&link.published);
-    let _warmup = watch(&mut consumer, width, height, 10, Duration::from_secs(30));
+    let _warmup = watch(&mut consumer, |_| (width, height), 10, Duration::from_secs(30));
     let started = Instant::now();
-    let seen = watch(&mut consumer, width, height, 300, Duration::from_secs(60));
+    let seen = watch(&mut consumer, |_| (width, height), 300, Duration::from_secs(60));
     let elapsed = started.elapsed();
     drop(consumer);
     drop(setup);

@@ -1,8 +1,8 @@
 //! The receiving half's local publication: a Jackstay CPU source that
 //! consumers attach to exactly as they would to katzensteg or Porthole.
 //!
-//! The socket is bound fresh at a path (never replacing another
-//! publication's), made owner-only and unlinked on shutdown. Each accepted
+//! The socket is bound owner-only at a path, never replacing another
+//! publication's ([`crate::link::bind_private`]), and unlinked on shutdown. Each accepted
 //! connection gets its own setup thread: the v3 track handshake offers the
 //! one video track in host time, and CPU setup continues on the same stream.
 //! Each decoded frame is copied into the arena, BGRA, full frame.
@@ -10,10 +10,7 @@
 //! Adapted from Porthole's `cpu_publication`, without the IOSurface readback.
 
 use std::{
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -80,14 +77,7 @@ impl Publication {
             path: path.to_path_buf(),
             source,
         };
-        if path.exists() {
-            return Err(bind(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "path exists; another publication may own it",
-            )));
-        }
-        let listener = UnixListener::bind(path).map_err(bind)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(bind)?;
+        let listener = crate::link::bind_private(path).map_err(bind)?;
         listener.set_nonblocking(true).map_err(bind)?;
         let stop = Arc::new(AtomicBool::new(false));
         let connections: Connections = Arc::new(Mutex::new(Vec::new()));
@@ -188,10 +178,11 @@ impl Publication {
         if let Err(e) = producer.poll_cleanup() {
             eprintln!("jackstay-net publication: cleanup: {e}");
         }
-        if self.pending.is_some() {
+        if let Some(pending) = self.pending {
             match producer.advance_reconfiguration() {
                 Ok(ReconfigurationStatus::Ready { .. }) => {
-                    self.installed = self.pending.take().unwrap_or(self.installed);
+                    self.installed = pending;
+                    self.pending = None;
                 }
                 Ok(ReconfigurationStatus::PausedCapacity { .. }) => {}
                 Err(e) => eprintln!("jackstay-net publication: reconfiguration: {e}"),

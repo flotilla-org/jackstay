@@ -1,25 +1,33 @@
 //! Receives a VP9 link from jackstay-net-send and republishes it as a local
 //! Jackstay CPU source.
 //!
-//! ```text
-//! jackstay-net-recv --publish <socket path> (--listen | --connect) <address>
-//!     [--label <source label>] [--token <t>] [--chroma prefer444|require444|any]
-//!     [--no-444]
-//! ```
-//!
 //! An address is `unix:<path>` or `tcp:<host>:<port>`; a link is two
 //! connections to it, control then media. The source at `--publish` is bound
 //! when the first codec configuration arrives and unlinked when the link
 //! ends. With `--listen` the receiver serves one link at a time until
 //! interrupted; with `--connect` it runs one link. Each run's report is
 //! printed to stderr as JSON.
+//!
+//! The link is unencrypted and the token is a shared secret, not transport
+//! authentication: use a forwarded Unix socket, or TCP on loopback or a
+//! trusted network. Listening on TCP beyond loopback needs a token.
+//! `JACKSTAY_NET_TOKEN` supplies it without putting it on the command line.
+
+const USAGE: &str = "\
+usage: jackstay-net-recv --publish <socket path> (--listen | --connect) <address>
+           [--label <source label>] [--token <t>] [--chroma prefer444|require444|any] [--no-444]
+  <address> is unix:<path> or tcp:<host>:<port>; JACKSTAY_NET_TOKEN sets the token.";
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
     match unix::main() {
         Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            std::process::ExitCode::SUCCESS
+        }
         Err(e) => {
-            eprintln!("jackstay-net-recv: {e}");
+            eprintln!("jackstay-net-recv: {e}\n{USAGE}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -64,10 +72,11 @@ mod unix {
         let mut label = None;
         let mut mode = None;
         let mut config = ReceiverConfig::new(PathBuf::new());
+        config.token = std::env::var("JACKSTAY_NET_TOKEN").unwrap_or_default();
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--publish" => publish = args.next().map(PathBuf::from),
+                "--publish" => publish = Some(PathBuf::from(args.next().ok_or("--publish needs a path")?)),
                 "--label" => label = Some(args.next().ok_or("--label needs a value")?),
                 "--listen" => mode = Some(Mode::Listen(args.next().ok_or("--listen needs an address")?.parse()?)),
                 "--connect" => mode = Some(Mode::Connect(args.next().ok_or("--connect needs an address")?.parse()?)),
@@ -81,14 +90,22 @@ mod unix {
                     }
                 }
                 "--no-444" => config.accept_444 = false,
-                "-h" | "--help" => return Err("usage: see the module documentation".into()),
+                // An empty error asks main for the usage on stdout.
+                "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("unknown argument {other}")),
             }
         }
         let publish = publish.ok_or("--publish is required")?;
         config.label = label.unwrap_or_else(|| publish.display().to_string());
         config.publish = publish;
-        Ok((mode.ok_or("--listen or --connect is required")?, config))
+        let mode = mode.ok_or("--listen or --connect is required")?;
+        if let Mode::Listen(address) = &mode
+            && !address.is_local()
+            && config.token.is_empty()
+        {
+            return Err("listening beyond loopback needs a token (--token or JACKSTAY_NET_TOKEN)".into());
+        }
+        Ok((mode, config))
     }
 
     fn run_once(control: link::Socket, media: link::Socket, config: &ReceiverConfig) {

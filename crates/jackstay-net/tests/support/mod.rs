@@ -14,6 +14,24 @@ use jackstay_producer::{Builder, Frame, Producer, Source};
 /// Starts a synthetic publication of `width` x `height` BGRA frames at about
 /// 60 frames a second, on a Local Endpoint unique to this process and `name`.
 pub fn start(name: &str, width: u32, height: u32) -> (Source, Endpoint) {
+    start_with(
+        name,
+        Synthetic {
+            width,
+            height,
+            next: 0,
+            last: None,
+            resize: None,
+        },
+    )
+}
+
+/// Starts `synthetic` as a publication; the arena fits its larger size.
+pub fn start_with(name: &str, synthetic: Synthetic) -> (Source, Endpoint) {
+    let (width, height) = match synthetic.resize {
+        Some((_, w, h)) => (synthetic.width.max(w), synthetic.height.max(h)),
+        None => (synthetic.width, synthetic.height),
+    };
     let endpoint = Endpoint::new(Scope::User, &format!("jsn-{name}-{}", std::process::id()), Transport::LocalStream).unwrap();
     let source = Builder::new(
         endpoint.clone(),
@@ -27,12 +45,7 @@ pub fn start(name: &str, width: u32, height: u32) -> (Source, Endpoint) {
             drain_timeout: Duration::from_secs(5),
         },
         Config::default(),
-        Synthetic {
-            width,
-            height,
-            next: 0,
-            last: None,
-        },
+        synthetic,
     )
     .start()
     .unwrap();
@@ -63,6 +76,19 @@ pub struct Synthetic {
     pub height: u32,
     pub next: u64,
     pub last: Option<Instant>,
+    /// From this sequence on, frames have this size.
+    pub resize: Option<(u64, u32, u32)>,
+}
+
+impl Synthetic {
+    /// The size of frame `sequence`.
+    #[must_use]
+    pub fn size(&self, sequence: u64) -> (u32, u32) {
+        match self.resize {
+            Some((from, w, h)) if sequence >= from => (w, h),
+            _ => (self.width, self.height),
+        }
+    }
 }
 
 impl Producer for Synthetic {
@@ -72,16 +98,17 @@ impl Producer for Synthetic {
         }
         self.last = Some(Instant::now());
         self.next += 1;
+        let (width, height) = self.size(self.next);
         Some(Frame {
             descriptor: FrameDescriptor {
                 sequence: self.next,
-                width: self.width,
-                height: self.height,
-                stride: self.width * 4,
+                width,
+                height,
+                stride: width * 4,
                 pixel_format: PixelFormat::Bgra8Unorm as u32,
                 ..Default::default()
             },
-            bytes: pattern(self.width, self.height, self.next),
+            bytes: pattern(width, height, self.next),
         })
     }
     fn execute(&mut self, work: Work) -> Outcome {

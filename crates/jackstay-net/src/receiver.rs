@@ -140,7 +140,7 @@ fn exchange_hello<S: LinkStream>(control: &S, config: &ReceiverConfig) -> Result
         return Err(ReceiverError::BadHello(peer.header.kind));
     }
     let peer: Hello = wire::json_body(&peer)?;
-    if peer.token != config.token {
+    if !wire::token_matches(&config.token, &peer.token) {
         return Err(ReceiverError::Token);
     }
     let mine = config.capabilities();
@@ -324,6 +324,9 @@ pub fn run<S: LinkStream>(
                         });
                     }
                     report.configurations += 1;
+                    // A later configuration with another size needs nothing
+                    // here: the decoder follows the stream, and publishing a
+                    // frame of a new size reconfigures the arena.
                     let mut slot = publication.lock().expect("publication poisoned");
                     if slot.is_none() {
                         *slot = Some(Publication::bind(
@@ -356,6 +359,12 @@ pub fn run<S: LinkStream>(
                         report.frames_skipped += 1;
                         continue;
                     }
+                    if publication.lock().expect("publication poisoned").is_none() {
+                        // A sender always configures before its first
+                        // keyframe; a frame without one has nothing to decode with.
+                        report.frames_skipped += 1;
+                        continue;
+                    }
                     let body = FrameBody::decode(&message.body)?;
                     for op in body.ops {
                         let Op::Video { access_unit, .. } = op;
@@ -378,7 +387,7 @@ pub fn run<S: LinkStream>(
                             .estimate()
                             .map_or_else(crate::host_now_ns, |e| e.local_from_remote(body.descriptor.timestamp_ns));
                         let mut slot = publication.lock().expect("publication poisoned");
-                        let Some(p) = slot.as_mut() else { continue };
+                        let p = slot.as_mut().expect("bound before any decode");
                         match p.publish(&pixels, decoded.width, decoded.height, body.descriptor.sequence, timestamp)? {
                             PublishOutcome::Published { .. } => report.frames_published += 1,
                             PublishOutcome::Dropped => report.frames_dropped_by_arena += 1,

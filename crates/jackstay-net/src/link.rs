@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -136,15 +136,7 @@ impl LinkListener {
     pub fn bind(address: &Address) -> io::Result<Self> {
         match address {
             Address::Unix(path) => {
-                use std::os::unix::fs::PermissionsExt;
-                if path.exists() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("{}: path exists", path.display()),
-                    ));
-                }
-                let listener = UnixListener::bind(path)?;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                let listener = bind_private(path)?;
                 listener.set_nonblocking(true)?;
                 Ok(Self::Unix(listener, path.clone()))
             }
@@ -213,6 +205,45 @@ impl Drop for LinkListener {
     }
 }
 
+/// Binds a Unix socket at `path` that only this user can ever reach, and
+/// never replaces an existing path.
+///
+/// The socket is bound inside a fresh owner-only directory beside `path`,
+/// made owner-only itself, and then hard-linked into place, which fails if
+/// `path` exists. So no peer can connect while the socket still has the
+/// umask's permissions, and two binders cannot both win.
+pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no file name"))?;
+    let staging = parent.join(format!(
+        ".{}.{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let staged = staging.join("s");
+    let result = (|| {
+        let listener = UnixListener::bind(&staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::hard_link(&staged, path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: path exists", path.display()))
+            } else {
+                e
+            }
+        })?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&staging);
+    result
+}
+
 /// Opens one link to `address`: `(control, media)`.
 pub fn connect(address: &Address) -> io::Result<(Socket, Socket)> {
     let one = || -> io::Result<Socket> {
@@ -258,12 +289,30 @@ mod tests {
         assert!(!dir.join("l").exists(), "the listener unlinks its socket");
         let listener = LinkListener::bind(&Address::Unix(dir.join("s"))).unwrap();
         assert!(listener.accept(&AtomicBool::new(true)).unwrap().is_none(), "stop ends the wait");
+        drop(listener);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
         assert!("ws://x".parse::<Address>().is_err());
         assert!(Address::Unix("/x".into()).is_local());
         assert!("tcp:127.0.0.1:1".parse::<Address>().unwrap().is_local());
         assert!("tcp:[::1]:1".parse::<Address>().unwrap().is_local());
         assert!(!"tcp:0.0.0.0:1".parse::<Address>().unwrap().is_local());
         assert!(!"tcp:192.0.2.1:1".parse::<Address>().unwrap().is_local());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_sockets_are_owner_only_and_never_replace_a_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jsn-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sock");
+        let listener = bind_private(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _client = UnixStream::connect(&path).unwrap();
+        assert!(listener.accept().is_ok(), "the linked path reaches the listener");
+        let again = bind_private(&path).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the socket remains");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

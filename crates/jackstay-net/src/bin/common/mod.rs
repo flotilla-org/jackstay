@@ -1,21 +1,22 @@
 //! What jackstay-net-send and jackstay-net-recv share: the main wrapper,
-//! link options, the listen guard and the listen/connect loop.
+//! link options and the listen/connect loop.
 
 use std::sync::{Arc, atomic::AtomicBool};
 
 use jackstay::local::{Endpoint, Scope, Transport};
 use jackstay_graph::ChromaPolicy;
 use jackstay_net::{
-    link::{self, Address, LinkListener, Socket},
+    link::{self, LinkListener, Socket},
     scope::{INTERRUPTED, catch_interrupts},
 };
 
 /// Shared help for the link options.
 pub const LINK_USAGE: &str = "\
-  <address> is unix:<path> or tcp:<host>:<port>; a link is two connections to it.
-  --token is a shared secret for links that already run inside a tunnel
-  (SSH, Tender): it is sent before the peer is checked, so it is not
-  authentication. JACKSTAY_NET_TOKEN sets it off the command line.";
+  <link name> is a Jackstay local endpoint name: a local stream socket (a Unix
+  socket; a named pipe on Windows) private to this user. A link is two
+  connections to it, control then media. Between hosts, forward it with
+  Tender or `ssh -L <local socket>:<remote socket>`; the link has no
+  authentication of its own. The listening half prints its socket.";
 
 /// Runs `run`, printing `usage` on `-h` (an empty error) or after an error.
 pub fn main(name: &str, usage: &str, run: impl FnOnce() -> Result<(), String>) -> std::process::ExitCode {
@@ -33,14 +34,13 @@ pub fn main(name: &str, usage: &str, run: impl FnOnce() -> Result<(), String>) -
 }
 
 pub enum Mode {
-    Listen(Address),
-    Connect(Address),
+    Listen(Endpoint),
+    Connect(Endpoint),
 }
 
 /// The options both halves take.
 pub struct Link {
     pub mode: Option<Mode>,
-    pub token: String,
     pub chroma_policy: ChromaPolicy,
 }
 
@@ -48,7 +48,6 @@ impl Link {
     pub fn new() -> Self {
         Self {
             mode: None,
-            token: std::env::var("JACKSTAY_NET_TOKEN").unwrap_or_default(),
             chroma_policy: ChromaPolicy::Prefer444,
         }
     }
@@ -57,9 +56,8 @@ impl Link {
     pub fn parse(&mut self, arg: &str, args: &mut impl Iterator<Item = String>) -> Result<bool, String> {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg {
-            "--listen" => self.mode = Some(Mode::Listen(value()?.parse()?)),
-            "--connect" => self.mode = Some(Mode::Connect(value()?.parse()?)),
-            "--token" => self.token = value()?,
+            "--listen" => self.mode = Some(Mode::Listen(endpoint(&value()?)?)),
+            "--connect" => self.mode = Some(Mode::Connect(endpoint(&value()?)?)),
             "--chroma" => {
                 self.chroma_policy = match value()?.as_str() {
                     "prefer444" => ChromaPolicy::Prefer444,
@@ -76,25 +74,19 @@ impl Link {
     }
 
     /// Runs `half` on one link with `--connect`, or on each accepted link
-    /// with `--listen` until interrupted. Listening on TCP beyond loopback
-    /// needs a token.
+    /// with `--listen` until interrupted.
     pub fn serve(self, mut half: impl FnMut(Socket, Socket, Arc<AtomicBool>)) -> Result<(), String> {
         let mode = self.mode.ok_or("--listen or --connect is required")?;
-        if let Mode::Listen(address) = &mode
-            && !address.is_local()
-            && self.token.is_empty()
-        {
-            return Err("listening beyond loopback needs a token (--token or JACKSTAY_NET_TOKEN)".into());
-        }
         catch_interrupts();
         let stop = || Arc::new(AtomicBool::new(false));
         match mode {
-            Mode::Connect(address) => {
-                let (control, media) = link::connect(&address).map_err(|e| e.to_string())?;
+            Mode::Connect(endpoint) => {
+                let (control, media) = link::connect(&endpoint).map_err(|e| e.to_string())?;
                 half(control, media, stop());
             }
-            Mode::Listen(address) => {
-                let listener = LinkListener::bind(&address).map_err(|e| e.to_string())?;
+            Mode::Listen(endpoint) => {
+                let listener = LinkListener::bind(&endpoint).map_err(|e| e.to_string())?;
+                eprintln!("listening on {}", endpoint.render().map_err(|e| e.to_string())?);
                 while let Some((control, media)) = listener.accept(&INTERRUPTED).map_err(|e| e.to_string())? {
                     half(control, media, stop());
                 }

@@ -5,17 +5,16 @@
 //! each, until interrupted; with `--connect` it runs one link. Each run's
 //! report is printed to stderr as JSON.
 //!
-//! The link carries the screen unencrypted. Run it inside a tunnel (SSH,
-//! Tender) beyond the local machine; the token is a shared secret, sent
-//! before the peer is checked, not authentication.
+//! The link runs over local stream sockets and has no authentication of its
+//! own; Tender or `ssh -L` carries it between hosts.
 
 #[cfg(unix)]
 #[path = "common/mod.rs"]
 mod common;
 
 const USAGE: &str = "\
-usage: jackstay-net-send --source <endpoint name> (--listen | --connect) <address>
-           [--token <t>] [--chroma prefer444|require444|any] [--offer-444]
+usage: jackstay-net-send --source <endpoint name> (--listen | --connect) <link name>
+           [--chroma prefer444|require444|any] [--offer-444]
            [--bitrate-kbps <n>] [--speed <n>] [--keyframe-interval <frames>]";
 
 #[cfg(unix)]
@@ -50,7 +49,6 @@ fn main() -> std::process::ExitCode {
         }
         let source = source.ok_or("--source is required")?;
         config.encoder.validate().map_err(|e| e.to_string())?;
-        config.token.clone_from(&link.token);
         config.chroma_policy = link.chroma_policy;
         link.serve(|control, media, stop| {
             common::report("jackstay-net-send", sender::run(&source, media, control, config.clone(), stop));

@@ -57,10 +57,10 @@ pub fn endpoint(name: &str) -> Endpoint {
     Endpoint::new(Scope::User, &format!("jsn-{name}-{}", std::process::id()), Transport::LocalStream).unwrap()
 }
 
-/// A socket pair as two link sockets.
+/// A connected pair of link sockets.
 pub fn link_pair() -> (jackstay_net::link::Socket, jackstay_net::link::Socket) {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
-    (jackstay_net::link::Socket::Unix(a), jackstay_net::link::Socket::Unix(b))
+    (a.into(), b.into())
 }
 
 /// Colour bars with a white block whose column follows the sequence.

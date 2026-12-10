@@ -60,9 +60,6 @@ pub struct SenderConfig {
     /// plenty.
     pub holding: u32,
     pub chroma_policy: ChromaPolicy,
-    /// Token both halves were given by whoever set up the link; empty means
-    /// a trusted link.
-    pub token: String,
     pub encoder: EncoderConfig,
 }
 
@@ -71,7 +68,6 @@ impl Default for SenderConfig {
         Self {
             holding: 2,
             chroma_policy: ChromaPolicy::Prefer444,
-            token: String::new(),
             encoder: EncoderConfig::default(),
         }
     }
@@ -272,7 +268,6 @@ fn exchange_hello(control: &mut Socket, config: &SenderConfig) -> Result<CodecDe
         protocol_version: wire::VERSION,
         capabilities: mine,
         chroma_policy: config.chroma_policy,
-        token: config.token.clone(),
     };
     let peer = wire::exchange_hello(control, &hello, true)?;
     let decision = decide(config.chroma_policy, mine, peer.capabilities)?;

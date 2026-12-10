@@ -67,7 +67,6 @@ pub struct ReceiverConfig {
     /// Where to republish. Its name is also the offer's source label.
     pub publish: Endpoint,
     pub chroma_policy: ChromaPolicy,
-    pub token: String,
     /// Sent to the peer once, at the start.
     pub target: Target,
     /// The republished arena; its payload capacity comes from the stream.
@@ -83,7 +82,6 @@ impl ReceiverConfig {
         Self {
             publish,
             chroma_policy: ChromaPolicy::Prefer444,
-            token: String::new(),
             target: Target {
                 holding: Some(2),
                 ..Target::default()
@@ -168,7 +166,6 @@ fn exchange_hello(control: &mut Socket, config: &ReceiverConfig) -> Result<Codec
         protocol_version: wire::VERSION,
         capabilities: mine,
         chroma_policy: config.chroma_policy,
-        token: config.token.clone(),
     };
     let peer = wire::exchange_hello(control, &hello, false)?;
     // Both ends decide with the sender's policy, so they agree.

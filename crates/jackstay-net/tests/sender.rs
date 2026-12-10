@@ -51,7 +51,6 @@ fn sends_decodable_vp9_and_answers_control() {
             protocol_version: wire::VERSION,
             capabilities: vp9::capabilities(&EncoderConfig::default()),
             chroma_policy: ChromaPolicy::Prefer444,
-            token: String::new(),
         },
     )
     .unwrap()

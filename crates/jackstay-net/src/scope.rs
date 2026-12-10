@@ -94,7 +94,7 @@ mod tests {
     fn dropping_the_scope_wakes_blocked_reads_and_waits_and_joins_them() {
         let (media, _media_peer) = UnixStream::pair().unwrap();
         let (control, _control_peer) = UnixStream::pair().unwrap();
-        let (media, control) = (Socket::Unix(media), Socket::Unix(control));
+        let (media, control) = (Socket::from(media), Socket::from(control));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Cancellation::new().unwrap();
         let mut scope = Scope::new(stop.clone(), [&media, &control], Some(cancel.clone())).unwrap();

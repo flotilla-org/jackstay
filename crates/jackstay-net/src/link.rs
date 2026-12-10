@@ -1,21 +1,33 @@
 //! The byte streams a link runs over, and the error both halves report.
-//! The host opens the streams (a forwarded Unix socket, a TCP connection)
-//! and hands them in; the halves only read, write, clone a handle for a
-//! second thread, and shut them down to wake a blocked reader when stopping.
+//!
+//! A link is two connections to one Jackstay Local Endpoint, control first and
+//! media second, so each stays a stream of self-contained messages that a
+//! later transport could carry separately. Endpoints are local stream sockets
+//! (Unix sockets; named pipes on Windows) from [`jackstay::local`], which
+//! keeps them private to this user. Reaching another host is the forwarder's
+//! job (Tender, or `ssh -L` between two socket paths); the link has no
+//! authentication of its own.
+//!
+//! The halves only read, write, take a second handle for a second thread, and
+//! shut a stream down to wake a blocked reader when stopping.
 
 use std::{
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
-    os::unix::net::{UnixListener, UnixStream},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
+
+use jackstay::local::{self, Endpoint, Listener, Stream};
 
 /// How long a peer has to open the media connection after control.
 pub const SECOND_CONNECTION: Duration = Duration::from_secs(10);
 /// How long a peer has to send its hello once the link is open.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a wait for a link checks its stop flag.
+const POLL: Duration = Duration::from_millis(20);
 
 /// Why a half's run ended in failure.
 #[derive(Debug, thiserror::Error)]
@@ -28,8 +40,6 @@ pub enum Error {
     NoHello,
     #[error("peer sent {0:?} where a hello was expected")]
     BadHello(crate::wire::Kind),
-    #[error("peer token does not match the export grant")]
-    Token,
     #[error("codec decision: {0}")]
     Decision(#[from] jackstay_graph::DecisionError),
     #[error("decided on {0:?}, which this half cannot handle")]
@@ -48,150 +58,96 @@ pub enum Error {
     Vp9(#[from] crate::vp9::Vp9Error),
 }
 
-/// One of a link's two byte streams: a Unix socket or a TCP connection.
+/// One of a link's two byte streams.
 #[derive(Debug)]
-pub enum Socket {
-    Unix(UnixStream),
-    Tcp(TcpStream),
+pub struct Socket(Stream);
+
+impl From<Stream> for Socket {
+    fn from(stream: Stream) -> Self {
+        Self(stream)
+    }
 }
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Unix(s) => s.read(buf),
-            Self::Tcp(s) => s.read(buf),
-        }
+        self.0.read(buf)
     }
 }
 
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Unix(s) => s.write(buf),
-            Self::Tcp(s) => s.write(buf),
-        }
+        self.0.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Unix(s) => s.flush(),
-            Self::Tcp(s) => s.flush(),
-        }
+        self.0.flush()
     }
 }
 
 impl Socket {
-    /// Another handle on the same stream, for a second thread.
+    /// Another handle on the same stream, for a second thread. The one place
+    /// that duplicates a stream: named pipes will need their own here.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(match self {
-            Self::Unix(s) => Self::Unix(s.try_clone()?),
-            Self::Tcp(s) => Self::Tcp(s.try_clone()?),
-        })
+        self.0.try_clone().map(Self)
     }
 
     /// Ends both directions, waking any thread blocked on the stream.
     pub fn shutdown(&self) {
-        let _ = match self {
-            Self::Unix(s) => s.shutdown(Shutdown::Both),
-            Self::Tcp(s) => s.shutdown(Shutdown::Both),
-        };
+        if let Ok(handle) = local::shutdown_handle(&self.0) {
+            handle.shutdown();
+        }
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Self::Unix(s) => s.set_read_timeout(timeout),
-            Self::Tcp(s) => s.set_read_timeout(timeout),
-        }
+        self.0.set_read_timeout(timeout)
     }
 }
 
-/// Where a link is opened: `unix:<path>` or `tcp:<host>:<port>`.
-///
-/// A link is two connections to the same address, control first and media
-/// second: the connecting side opens them in that order and the listening
-/// side accepts them in that order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Address {
-    Unix(PathBuf),
-    Tcp(String),
-}
-
-impl Address {
-    /// Whether every address this names is on this host: a Unix socket, or
-    /// TCP that resolves only to loopback.
-    #[must_use]
-    pub fn is_local(&self) -> bool {
-        match self {
-            Self::Unix(_) => true,
-            Self::Tcp(addr) => {
-                use std::net::ToSocketAddrs;
-                addr.to_socket_addrs().is_ok_and(|mut addrs| addrs.all(|a| a.ip().is_loopback()))
-            }
-        }
-    }
-}
-
-impl std::str::FromStr for Address {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        if let Some(path) = s.strip_prefix("unix:") {
-            Ok(Self::Unix(path.into()))
-        } else if let Some(addr) = s.strip_prefix("tcp:") {
-            Ok(Self::Tcp(addr.into()))
-        } else {
-            Err(format!("{s}: expected unix:<path> or tcp:<host>:<port>"))
-        }
-    }
-}
-
-/// A bound link address. A Unix socket path is bound fresh (an existing path
-/// is refused), made owner-only, and unlinked on drop.
-pub enum LinkListener {
-    Unix(UnixListener, PathBuf),
-    Tcp(TcpListener),
+/// A bound link endpoint. A thread accepts connections for its whole life;
+/// [`Self::accept`] pairs them. Dropping it cancels the endpoint.
+pub struct LinkListener {
+    listener: std::sync::Arc<Listener>,
+    accepted: mpsc::Receiver<Result<Socket, local::Error>>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LinkListener {
-    pub fn bind(address: &Address) -> io::Result<Self> {
-        match address {
-            Address::Unix(path) => {
-                let listener = bind_private(path)?;
-                listener.set_nonblocking(true)?;
-                Ok(Self::Unix(listener, path.clone()))
+    /// Creates the endpoint; one served by a live listener is refused.
+    pub fn bind(endpoint: &Endpoint) -> Result<Self, local::Error> {
+        let listener = std::sync::Arc::new(Listener::bind(endpoint)?);
+        let (send, accepted) = mpsc::sync_channel(1);
+        let accepting = listener.clone();
+        let acceptor = std::thread::Builder::new().name("jackstay-net-accept".into()).spawn(move || {
+            loop {
+                let next = match accepting.accept() {
+                    // A peer the endpoint's policy refused never reaches a half.
+                    Err(local::Error::RefusedPeer(_)) => continue,
+                    Err(local::Error::Cancelled) => return,
+                    next => next.map(|c| Socket(c.into_stream())),
+                };
+                let failed = next.is_err();
+                if send.send(next).is_err() || failed {
+                    return;
+                }
             }
-            Address::Tcp(addr) => {
-                let listener = TcpListener::bind(addr)?;
-                listener.set_nonblocking(true)?;
-                Ok(Self::Tcp(listener))
-            }
-        }
+        })?;
+        Ok(Self {
+            listener,
+            accepted,
+            acceptor: Some(acceptor),
+        })
     }
 
-    /// The next connection, or `None` once `stop` is set or `deadline` passes. The listener is
-    /// polled rather than blocked on, so a signal handler that sets `stop`
-    /// ends the wait (std retries an accept interrupted by a signal).
-    fn accept_one(&self, stop: &AtomicBool, deadline: Option<Instant>) -> io::Result<Option<Socket>> {
+    /// The next connection, or `None` once `stop` is set or `deadline`
+    /// passes. Polling `stop` lets a signal handler end the wait.
+    fn next(&self, stop: &AtomicBool, deadline: Option<Instant>) -> Result<Option<Socket>, local::Error> {
         loop {
             if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let accepted = match self {
-                Self::Unix(l, _) => l.accept().map(|(s, _)| Socket::Unix(s)),
-                Self::Tcp(l) => l.accept().map(|(s, _)| Socket::Tcp(s)),
-            };
-            match accepted {
-                Ok(socket) => {
-                    // Accepted sockets can inherit the listener's O_NONBLOCK.
-                    match &socket {
-                        Socket::Unix(s) => s.set_nonblocking(false)?,
-                        Socket::Tcp(s) => {
-                            s.set_nonblocking(false)?;
-                            s.set_nodelay(true)?;
-                        }
-                    }
-                    return Ok(Some(socket));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => return Err(e),
+            match self.accepted.recv_timeout(POLL) {
+                Ok(next) => return next.map(Some),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(local::Error::Cancelled),
             }
         }
     }
@@ -201,12 +157,12 @@ impl LinkListener {
     /// that doesn't is dropped and the wait starts over, so an idle client
     /// cannot hold the listener. One link at a time: two peers connecting at
     /// once can be paired wrongly, and their hellos then fail.
-    pub fn accept(&self, stop: &AtomicBool) -> io::Result<Option<(Socket, Socket)>> {
+    pub fn accept(&self, stop: &AtomicBool) -> Result<Option<(Socket, Socket)>, local::Error> {
         loop {
-            let Some(control) = self.accept_one(stop, None)? else {
+            let Some(control) = self.next(stop, None)? else {
                 return Ok(None);
             };
-            match self.accept_one(stop, Some(Instant::now() + SECOND_CONNECTION))? {
+            match self.next(stop, Some(Instant::now() + SECOND_CONNECTION))? {
                 Some(media) => return Ok(Some((control, media))),
                 None if stop.load(Ordering::Relaxed) => return Ok(None),
                 None => drop(control),
@@ -217,128 +173,64 @@ impl LinkListener {
 
 impl Drop for LinkListener {
     fn drop(&mut self) {
-        if let Self::Unix(_, path) = self {
-            let _ = std::fs::remove_file(path);
+        self.listener.cancel();
+        // Free an acceptor blocked handing over a connection; its next accept
+        // then sees the cancel.
+        while self.accepted.try_recv().is_ok() {}
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
         }
     }
 }
 
-/// Binds a Unix socket at `path` that only this user can ever reach, and
-/// never replaces an existing path.
-///
-/// The socket is bound inside a fresh owner-only directory beside `path`,
-/// made owner-only itself, and then hard-linked into place, which fails if
-/// `path` exists. So no peer can connect while the socket still has the
-/// umask's permissions, and two binders cannot both win.
-pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no file name"))?;
-    let staging = parent.join(format!(
-        ".{}.{}-{}",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
-    let staged = staging.join("s");
-    let result = (|| {
-        let listener = UnixListener::bind(&staged)?;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::hard_link(&staged, path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: path exists", path.display()))
-            } else {
-                e
-            }
-        })?;
-        Ok(listener)
-    })();
-    let _ = std::fs::remove_file(&staged);
-    let _ = std::fs::remove_dir(&staging);
-    result
-}
-
-/// Opens one link to `address`: `(control, media)`.
-pub fn connect(address: &Address) -> io::Result<(Socket, Socket)> {
-    let one = || -> io::Result<Socket> {
-        match address {
-            Address::Unix(path) => Ok(Socket::Unix(UnixStream::connect(path)?)),
-            Address::Tcp(addr) => {
-                let s = TcpStream::connect(addr)?;
-                s.set_nodelay(true)?;
-                Ok(Socket::Tcp(s))
-            }
-        }
-    };
-    let control = one()?;
-    let media = one()?;
-    Ok((control, media))
+/// Opens one link to `endpoint`: `(control, media)`. Each connection checks
+/// that the server runs as this user before any bytes flow.
+pub fn connect(endpoint: &Endpoint) -> Result<(Socket, Socket), local::Error> {
+    let control = local::connect(endpoint)?.into_stream();
+    let media = local::connect(endpoint)?.into_stream();
+    Ok((Socket(control), Socket(media)))
 }
 
 #[cfg(test)]
 mod tests {
+    use jackstay::local::{Scope, Transport};
+
     use super::*;
 
-    #[test]
-    fn a_link_is_control_then_media_on_one_address() {
-        let dir = std::env::temp_dir().join(format!("jsn-link-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for address in [Address::Unix(dir.join("l")), "tcp:127.0.0.1:0".parse().unwrap()] {
-            let listener = LinkListener::bind(&address).unwrap();
-            let address = match &listener {
-                LinkListener::Tcp(l) => Address::Tcp(l.local_addr().unwrap().to_string()),
-                LinkListener::Unix(..) => address,
-            };
-            let far = std::thread::spawn(move || listener.accept(&AtomicBool::new(false)).unwrap().unwrap());
-            let (mut control, mut media) = connect(&address).unwrap();
-            let (mut far_control, mut far_media) = far.join().unwrap();
-            control.write_all(b"c").unwrap();
-            media.write_all(b"m").unwrap();
-            let mut buf = [0; 1];
-            far_control.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"c");
-            far_media.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"m");
-        }
-        assert!(!dir.join("l").exists(), "the listener unlinks its socket");
-        let listener = LinkListener::bind(&Address::Unix(dir.join("s"))).unwrap();
-        assert!(listener.accept(&AtomicBool::new(true)).unwrap().is_none(), "stop ends the wait");
-        drop(listener);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
-        assert!("ws://x".parse::<Address>().is_err());
-        assert!(Address::Unix("/x".into()).is_local());
-        assert!("tcp:127.0.0.1:1".parse::<Address>().unwrap().is_local());
-        assert!("tcp:[::1]:1".parse::<Address>().unwrap().is_local());
-        assert!(!"tcp:0.0.0.0:1".parse::<Address>().unwrap().is_local());
-        assert!(!"tcp:192.0.2.1:1".parse::<Address>().unwrap().is_local());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn endpoint(name: &str) -> Endpoint {
+        Endpoint::new(Scope::User, &format!("jsn-{name}-{}", std::process::id()), Transport::LocalStream).unwrap()
     }
 
     #[test]
-    fn private_sockets_are_owner_only_and_never_replace_a_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("jsn-private-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("p.sock");
-        let listener = bind_private(&path).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let _client = UnixStream::connect(&path).unwrap();
-        assert!(listener.accept().is_ok(), "the linked path reaches the listener");
-        let again = bind_private(&path).unwrap_err();
-        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the socket remains");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_link_is_control_then_media_on_one_endpoint() {
+        let endpoint = endpoint("link");
+        let listener = LinkListener::bind(&endpoint).unwrap();
+        assert!(matches!(LinkListener::bind(&endpoint), Err(local::Error::InUse)));
+        let far = std::thread::spawn(move || {
+            let link = listener.accept(&AtomicBool::new(false)).unwrap().unwrap();
+            (listener, link)
+        });
+        let (mut control, mut media) = connect(&endpoint).unwrap();
+        let (listener, (mut far_control, mut far_media)) = far.join().unwrap();
+        control.write_all(b"c").unwrap();
+        media.write_all(b"m").unwrap();
+        let mut buf = [0; 1];
+        far_control.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"c");
+        far_media.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"m");
+        assert!(listener.accept(&AtomicBool::new(true)).unwrap().is_none(), "stop ends the wait");
+        drop(listener);
+        assert!(connect(&endpoint).is_err(), "dropping the listener closes the endpoint");
     }
 
     #[test]
     fn shutting_a_socket_wakes_its_other_handles() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let b = Socket::Tcp(listener.accept().unwrap().0);
+        let endpoint = endpoint("shutdown");
+        let listener = LinkListener::bind(&endpoint).unwrap();
+        let far = std::thread::spawn(move || listener.accept(&AtomicBool::new(false)).unwrap().unwrap());
+        let (mut a, _media) = connect(&endpoint).unwrap();
+        let (b, _far_media) = far.join().unwrap();
         let mut b2 = b.try_clone().unwrap();
         a.write_all(b"hi").unwrap();
         let mut buf = [0; 2];

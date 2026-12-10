@@ -2,9 +2,9 @@
 //!
 //! The sending side is an ordinary Jackstay consumer that encodes what it
 //! acquires; the receiving side is an ordinary producer that decodes and
-//! republishes it. They talk over two byte streams, media and control, carried
-//! by whatever the host forwarded. This crate knows nothing of who opened
-//! those sockets.
+//! republishes it. They talk over two byte streams, control and media, which
+//! [`link`] opens on local stream sockets; Tender or `ssh -L` forwards them
+//! between hosts.
 //!
 //! It holds the platform-neutral pieces moved from Porthole's
 //! `jackstay-bridge`: the link framing in [`wire`], clock mapping in

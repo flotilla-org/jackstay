@@ -417,10 +417,6 @@ pub struct Hello {
     pub capabilities: CodecCapabilities,
     #[serde(default)]
     pub chroma_policy: ChromaPolicy,
-    /// The token the coordinator minted for this export; each half checks the
-    /// other's against what it was given. Empty when the link is trusted.
-    #[serde(default)]
-    pub token: String,
 }
 
 /// Sent before every keyframe so late joiners and relays are self-contained.
@@ -441,26 +437,9 @@ pub struct CodecConfig {
     pub parameter_sets: Vec<Vec<u8>>,
 }
 
-/// Compares a peer's hello token with the expected one in time that does
-/// not depend on where they differ.
-///
-/// The token is a shared secret checked by both halves, for links that
-/// already run inside a tunnel (SSH, Tender); it is not authentication of
-/// the transport. Each half sends its hello, token included, before checking
-/// the peer's (the sending half speaks first), so the link itself must reach
-/// the intended peer.
-#[must_use]
-pub fn token_matches(expected: &str, got: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), got.as_bytes());
-    let mut diff = u8::from(a.len() != b.len());
-    for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
-    }
-    diff == 0
-}
-
-/// Swaps hellos on a link's control stream and checks the peer's token. The
-/// sending half writes first and the receiving half reads first (`first`
+/// Swaps hellos on a link's control stream. The link has no authentication
+/// of its own: its endpoints are private to this user and whatever forwards
+/// them between hosts decides who reaches them. The sending half writes first and the receiving half reads first (`first`
 /// says which this is). The peer gets [`crate::link::HELLO_TIMEOUT`] to
 /// answer, so a silent peer cannot hold a listener.
 pub fn exchange_hello(control: &mut crate::link::Socket, mine: &Hello, first: bool) -> Result<Hello, crate::link::Error> {
@@ -477,9 +456,6 @@ pub fn exchange_hello(control: &mut crate::link::Socket, mine: &Hello, first: bo
         return Err(Error::BadHello(peer.header.kind));
     }
     let peer: Hello = json_body(&peer)?;
-    if !token_matches(&mine.token, &peer.token) {
-        return Err(Error::Token);
-    }
     if !first {
         send(control)?;
     }
@@ -676,7 +652,6 @@ mod tests {
                 ..Default::default()
             },
             chroma_policy: ChromaPolicy::Prefer444,
-            token: "abc".into(),
         };
         let m = json_message(Kind::Hello, 0, &hello).unwrap();
         assert_eq!(json_body::<Hello>(&m).unwrap(), hello);
@@ -693,15 +668,6 @@ mod tests {
         };
         let m = json_message(Kind::CodecConfig, 0, &cfg).unwrap();
         assert_eq!(json_body::<CodecConfig>(&m).unwrap(), cfg);
-    }
-
-    #[test]
-    fn tokens_match_only_exactly() {
-        assert!(token_matches("", ""));
-        assert!(token_matches("abc", "abc"));
-        assert!(!token_matches("abc", "abd"));
-        assert!(!token_matches("abc", "ab"));
-        assert!(!token_matches("", "a"));
     }
 
     #[test]

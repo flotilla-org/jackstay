@@ -441,6 +441,24 @@ pub struct CodecConfig {
     pub parameter_sets: Vec<Vec<u8>>,
 }
 
+/// Compares a peer's hello token with the expected one in time that does
+/// not depend on where they differ.
+///
+/// The token is a shared secret checked by both halves; it is not
+/// authentication of the transport. Each half sends its hello, token
+/// included, before checking the peer's (the sending half speaks first), so
+/// the link itself must reach the intended peer: a forwarded Unix socket, or
+/// TCP on loopback or a trusted network.
+#[must_use]
+pub fn token_matches(expected: &str, got: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), got.as_bytes());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
+}
+
 pub type TargetMsg = Target;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +666,15 @@ mod tests {
         };
         let m = json_message(Kind::CodecConfig, 0, &cfg).unwrap();
         assert_eq!(json_body::<CodecConfig>(&m).unwrap(), cfg);
+    }
+
+    #[test]
+    fn tokens_match_only_exactly() {
+        assert!(token_matches("", ""));
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abc", "abd"));
+        assert!(!token_matches("abc", "ab"));
+        assert!(!token_matches("", "a"));
     }
 
     #[test]

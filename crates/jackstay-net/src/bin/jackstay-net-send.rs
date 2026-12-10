@@ -1,23 +1,33 @@
 //! Encodes a local Jackstay CPU publication in VP9 and sends it over a link.
 //!
-//! ```text
-//! jackstay-net-send --source <publication socket> (--listen | --connect) <address>
-//!     [--token <t>] [--chroma prefer444|require444|any] [--offer-444]
-//!     [--bitrate-kbps <n>] [--speed <n>] [--keyframe-interval <frames>]
-//! ```
-//!
 //! An address is `unix:<path>` or `tcp:<host>:<port>`; a link is two
 //! connections to it, control then media. With `--listen` the sender serves
 //! one link at a time, attaching to the publication afresh for each, until
 //! interrupted. With `--connect` it runs one link. Each run's report is
 //! printed to stderr as JSON.
+//!
+//! The link carries the screen unencrypted, and the token is a shared secret,
+//! not transport authentication: use a forwarded Unix socket, or TCP on
+//! loopback or a trusted network. Listening on TCP beyond loopback needs a
+//! token. `JACKSTAY_NET_TOKEN` supplies it without putting it on the command
+//! line.
+
+const USAGE: &str = "\
+usage: jackstay-net-send --source <publication socket> (--listen | --connect) <address>
+           [--token <t>] [--chroma prefer444|require444|any] [--offer-444]
+           [--bitrate-kbps <n>] [--speed <n>] [--keyframe-interval <frames>]
+  <address> is unix:<path> or tcp:<host>:<port>; JACKSTAY_NET_TOKEN sets the token.";
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
     match unix::main() {
         Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            std::process::ExitCode::SUCCESS
+        }
         Err(e) => {
-            eprintln!("jackstay-net-send: {e}");
+            eprintln!("jackstay-net-send: {e}\n{USAGE}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -61,7 +71,10 @@ mod unix {
     fn parse() -> Result<(PathBuf, Mode, SenderConfig), String> {
         let mut source = None;
         let mut mode = None;
-        let mut config = SenderConfig::default();
+        let mut config = SenderConfig {
+            token: std::env::var("JACKSTAY_NET_TOKEN").unwrap_or_default(),
+            ..SenderConfig::default()
+        };
         let mut args = std::env::args().skip(1);
         let number = |v: Option<String>, name: &str| -> Result<u32, String> {
             v.ok_or(format!("{name} needs a value"))?
@@ -70,7 +83,7 @@ mod unix {
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--source" => source = args.next().map(PathBuf::from),
+                "--source" => source = Some(PathBuf::from(args.next().ok_or("--source needs a path")?)),
                 "--listen" => mode = Some(Mode::Listen(args.next().ok_or("--listen needs an address")?.parse()?)),
                 "--connect" => mode = Some(Mode::Connect(args.next().ok_or("--connect needs an address")?.parse()?)),
                 "--token" => config.token = args.next().ok_or("--token needs a value")?,
@@ -86,15 +99,20 @@ mod unix {
                 "--bitrate-kbps" => config.encoder.bitrate_kbps = number(args.next(), "--bitrate-kbps")?,
                 "--speed" => config.encoder.speed = number(args.next(), "--speed")? as i32,
                 "--keyframe-interval" => config.encoder.keyframe_interval = number(args.next(), "--keyframe-interval")?,
-                "-h" | "--help" => return Err("usage: see the module documentation".into()),
+                // An empty error asks main for the usage on stdout.
+                "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        Ok((
-            source.ok_or("--source is required")?,
-            mode.ok_or("--listen or --connect is required")?,
-            config,
-        ))
+        let mode = mode.ok_or("--listen or --connect is required")?;
+        if let Mode::Listen(address) = &mode
+            && !address.is_local()
+            && config.token.is_empty()
+        {
+            return Err("listening beyond loopback needs a token (--token or JACKSTAY_NET_TOKEN)".into());
+        }
+        config.encoder.validate().map_err(|e| e.to_string())?;
+        Ok((source.ok_or("--source is required")?, mode, config))
     }
 
     fn run_once(source: &PathBuf, control: link::Socket, media: link::Socket, config: &SenderConfig) {

@@ -9,8 +9,11 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// How long a peer has to open the media connection after control.
+pub const SECOND_CONNECTION: Duration = Duration::from_secs(10);
 
 pub trait LinkStream: Read + Write + Send + Sized + 'static {
     /// Another handle on the same stream.
@@ -94,6 +97,21 @@ pub enum Address {
     Tcp(String),
 }
 
+impl Address {
+    /// Whether every address this names is on this host: a Unix socket, or
+    /// TCP that resolves only to loopback.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        match self {
+            Self::Unix(_) => true,
+            Self::Tcp(addr) => {
+                use std::net::ToSocketAddrs;
+                addr.to_socket_addrs().is_ok_and(|mut addrs| addrs.all(|a| a.ip().is_loopback()))
+            }
+        }
+    }
+}
+
 impl std::str::FromStr for Address {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
@@ -138,12 +156,12 @@ impl LinkListener {
         }
     }
 
-    /// The next connection, or `None` once `stop` is set. The listener is
+    /// The next connection, or `None` once `stop` is set or `deadline` passes. The listener is
     /// polled rather than blocked on, so a signal handler that sets `stop`
     /// ends the wait (std retries an accept interrupted by a signal).
-    fn accept_one(&self, stop: &AtomicBool) -> io::Result<Option<Socket>> {
+    fn accept_one(&self, stop: &AtomicBool, deadline: Option<Instant>) -> io::Result<Option<Socket>> {
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
             let accepted = match self {
@@ -169,10 +187,21 @@ impl LinkListener {
     }
 
     /// Accepts one link, `(control, media)`, or `None` once `stop` is set.
+    /// A peer gets [`SECOND_CONNECTION`] to open media after control; one
+    /// that doesn't is dropped and the wait starts over, so an idle client
+    /// cannot hold the listener. One link at a time: two peers connecting at
+    /// once can be paired wrongly, and their hellos then fail.
     pub fn accept(&self, stop: &AtomicBool) -> io::Result<Option<(Socket, Socket)>> {
-        let Some(control) = self.accept_one(stop)? else { return Ok(None) };
-        let Some(media) = self.accept_one(stop)? else { return Ok(None) };
-        Ok(Some((control, media)))
+        loop {
+            let Some(control) = self.accept_one(stop, None)? else {
+                return Ok(None);
+            };
+            match self.accept_one(stop, Some(Instant::now() + SECOND_CONNECTION))? {
+                Some(media) => return Ok(Some((control, media))),
+                None if stop.load(Ordering::Relaxed) => return Ok(None),
+                None => drop(control),
+            }
+        }
     }
 }
 
@@ -230,6 +259,11 @@ mod tests {
         let listener = LinkListener::bind(&Address::Unix(dir.join("s"))).unwrap();
         assert!(listener.accept(&AtomicBool::new(true)).unwrap().is_none(), "stop ends the wait");
         assert!("ws://x".parse::<Address>().is_err());
+        assert!(Address::Unix("/x".into()).is_local());
+        assert!("tcp:127.0.0.1:1".parse::<Address>().unwrap().is_local());
+        assert!("tcp:[::1]:1".parse::<Address>().unwrap().is_local());
+        assert!(!"tcp:0.0.0.0:1".parse::<Address>().unwrap().is_local());
+        assert!(!"tcp:192.0.2.1:1".parse::<Address>().unwrap().is_local());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

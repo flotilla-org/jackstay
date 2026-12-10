@@ -70,6 +70,9 @@ pub enum SenderError {
     NoHello,
 }
 
+/// Encoder failures in a row after which the run ends with the last one.
+const MAX_CONSECUTIVE_FAILURES: u32 = 30;
+
 fn arena<E: std::fmt::Display>(e: E) -> SenderError {
     SenderError::Arena(e.to_string())
 }
@@ -320,7 +323,7 @@ fn exchange_hello<S: LinkStream>(control: &S, config: &SenderConfig) -> Result<C
         return Err(SenderError::BadHello(peer.header.kind));
     }
     let peer: Hello = wire::json_body(&peer)?;
-    if peer.token != config.token {
+    if !wire::token_matches(&config.token, &peer.token) {
         return Err(SenderError::Token);
     }
     let decision = decide(config.chroma_policy, mine, peer.capabilities)?;
@@ -437,6 +440,7 @@ pub fn run<S: LinkStream>(
     let mut last_encode: Option<Instant> = None;
     let mut force_keyframe = true;
     let mut requested_epoch: Option<u64> = None;
+    let mut failures = 0u32;
     let outcome = (|| -> Result<(), SenderError> {
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -482,12 +486,17 @@ pub fn run<S: LinkStream>(
                         Err(err @ (vp9::Vp9Error::PixelFormat(_) | vp9::Vp9Error::Short { .. })) => return Err(err.into()),
                         Err(err) => {
                             report.encoder_errors += 1;
+                            failures += 1;
+                            if failures >= MAX_CONSECUTIVE_FAILURES {
+                                return Err(err.into());
+                            }
                             eprintln!("jackstay-net sender: encode failed: {err}");
                             force_keyframe = true;
                             continue;
                         }
                     };
                     drop(lease);
+                    failures = 0;
                     last_encode = Some(Instant::now());
                     for packet in packets {
                         report.frames_encoded += 1;

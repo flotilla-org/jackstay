@@ -97,6 +97,8 @@ pub enum Vp9Error {
     Short { len: usize, width: u32, height: u32, stride: u32 },
     #[error("decoder produced an image that is neither I420 nor I444")]
     ImageFormat,
+    #[error("encoder configuration: {0}")]
+    Config(&'static str),
 }
 
 /// Runs a shim call that reports failure as nonzero with a message in `err`.
@@ -168,6 +170,20 @@ impl Default for EncoderConfig {
 }
 
 impl EncoderConfig {
+    /// Checks the settings libvpx would otherwise reject with a generic error.
+    pub fn validate(&self) -> Result<(), Vp9Error> {
+        if !(-9..=9).contains(&self.speed) {
+            return Err(Vp9Error::Config("speed must be within -9..=9"));
+        }
+        if self.bitrate_kbps == 0 {
+            return Err(Vp9Error::Config("bitrate must be positive"));
+        }
+        if self.max_quantizer > 63 || self.min_quantizer > self.max_quantizer {
+            return Err(Vp9Error::Config("quantizers must satisfy min <= max <= 63"));
+        }
+        Ok(())
+    }
+
     /// The libvpx profile string for a chroma, for `CodecConfig::profile`.
     #[must_use]
     pub fn profile(chroma: Chroma) -> &'static str {
@@ -202,6 +218,7 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub fn new(width: u32, height: u32, chroma: Chroma, config: &EncoderConfig) -> Result<Self, Vp9Error> {
+        config.validate()?;
         let raw_config = RawEncoderConfig {
             width,
             height,
@@ -297,6 +314,7 @@ impl Encoder {
         if let Some(last) = self.last_pts {
             pts = pts.max(last + 1);
         }
+        // Duration only steers rate control; the first frame assumes 60 Hz.
         let duration = self.last_pts.map_or(16_667, |last| (pts - last) as u64);
         self.last_pts = Some(pts);
 
@@ -445,8 +463,7 @@ mod tests {
         sum as f64 / a.len() as f64
     }
 
-    fn round_trip(chroma: Chroma) {
-        let (w, h) = (160, 96);
+    fn round_trip(chroma: Chroma, (w, h): (u32, u32)) {
         let config = EncoderConfig::default();
         let mut encoder = Encoder::new(w, h, chroma, &config).unwrap();
         let mut decoder = Decoder::new(1).unwrap();
@@ -479,12 +496,37 @@ mod tests {
 
     #[test]
     fn profile_0_round_trips() {
-        round_trip(Chroma::Subsampled);
+        round_trip(Chroma::Subsampled, (160, 96));
     }
 
     #[test]
     fn profile_1_round_trips() {
-        round_trip(Chroma::Full);
+        round_trip(Chroma::Full, (160, 96));
+    }
+
+    #[test]
+    fn odd_sizes_round_trip() {
+        // The 4:2:0 chroma planes round up; 4:4:4 has none to round.
+        round_trip(Chroma::Subsampled, (161, 97));
+        round_trip(Chroma::Full, (161, 97));
+    }
+
+    #[test]
+    fn bad_settings_are_named() {
+        let bad = |c: EncoderConfig| matches!(Encoder::new(64, 64, Chroma::Subsampled, &c), Err(Vp9Error::Config(_)));
+        assert!(bad(EncoderConfig {
+            bitrate_kbps: 0,
+            ..EncoderConfig::default()
+        }));
+        assert!(bad(EncoderConfig {
+            min_quantizer: 40,
+            max_quantizer: 30,
+            ..EncoderConfig::default()
+        }));
+        assert!(bad(EncoderConfig {
+            max_quantizer: 64,
+            ..EncoderConfig::default()
+        }));
     }
 
     #[test]

@@ -54,6 +54,12 @@ typedef struct {
     int32_t full_range;
 } jsn_vp9_frame;
 
+static void fail(char *err, size_t err_len, const char *message) {
+    if (err != NULL && err_len > 0) {
+        snprintf(err, err_len, "%s", message);
+    }
+}
+
 static void describe(vpx_codec_ctx_t *codec, const char *what, char *err, size_t err_len) {
     if (err == NULL || err_len == 0) {
         return;
@@ -68,7 +74,7 @@ int32_t jsn_vp9_encoder_new(const jsn_vp9_encoder_config *config, jsn_vp9_encode
     vpx_codec_iface_t *iface = vpx_codec_vp9_cx();
     vpx_codec_enc_cfg_t cfg;
     if (vpx_codec_enc_config_default(iface, &cfg, 0) != VPX_CODEC_OK) {
-        snprintf(err, err_len, "no default VP9 encoder configuration");
+        fail(err, err_len, "no default VP9 encoder configuration");
         return -1;
     }
     cfg.g_w = config->width;
@@ -96,7 +102,7 @@ int32_t jsn_vp9_encoder_new(const jsn_vp9_encoder_config *config, jsn_vp9_encode
 
     jsn_vp9_encoder *enc = calloc(1, sizeof(*enc));
     if (enc == NULL) {
-        snprintf(err, err_len, "out of memory");
+        fail(err, err_len, "out of memory");
         return -1;
     }
     if (vpx_codec_enc_init(&enc->codec, iface, &cfg, 0) != VPX_CODEC_OK) {
@@ -106,7 +112,7 @@ int32_t jsn_vp9_encoder_new(const jsn_vp9_encoder_config *config, jsn_vp9_encode
     }
     vpx_img_fmt_t fmt = config->i444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420;
     if (vpx_img_alloc(&enc->image, fmt, config->width, config->height, 32) == NULL) {
-        snprintf(err, err_len, "image allocation failed");
+        fail(err, err_len, "image allocation failed");
         vpx_codec_destroy(&enc->codec);
         free(enc);
         return -1;
@@ -177,7 +183,7 @@ void jsn_vp9_encoder_free(jsn_vp9_encoder *enc) {
 int32_t jsn_vp9_decoder_new(uint32_t threads, jsn_vp9_decoder **out, char *err, size_t err_len) {
     jsn_vp9_decoder *dec = calloc(1, sizeof(*dec));
     if (dec == NULL) {
-        snprintf(err, err_len, "out of memory");
+        fail(err, err_len, "out of memory");
         return -1;
     }
     vpx_codec_dec_cfg_t cfg = {.threads = threads, .w = 0, .h = 0};

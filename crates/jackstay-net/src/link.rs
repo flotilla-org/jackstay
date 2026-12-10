@@ -1,0 +1,221 @@
+//! The byte streams a link runs over. The host opens them (a forwarded Unix
+//! socket, a TCP connection) and hands them in; the halves only read, write,
+//! clone a handle for a second thread, and shut them down to wake a blocked
+//! reader when stopping.
+
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    os::unix::net::{UnixListener, UnixStream},
+    path::PathBuf,
+};
+
+pub trait LinkStream: Read + Write + Send + Sized + 'static {
+    /// Another handle on the same stream.
+    fn try_clone_link(&self) -> io::Result<Self>;
+    /// Ends both directions, waking any thread blocked on the stream.
+    fn shutdown_link(&self);
+}
+
+impl LinkStream for UnixStream {
+    fn try_clone_link(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_link(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+impl LinkStream for TcpStream {
+    fn try_clone_link(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_link(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+/// A link stream of either kind, for hosts that take the address at run time.
+#[derive(Debug)]
+pub enum Socket {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl LinkStream for Socket {
+    fn try_clone_link(&self) -> io::Result<Self> {
+        Ok(match self {
+            Self::Unix(s) => Self::Unix(s.try_clone()?),
+            Self::Tcp(s) => Self::Tcp(s.try_clone()?),
+        })
+    }
+    fn shutdown_link(&self) {
+        match self {
+            Self::Unix(s) => s.shutdown_link(),
+            Self::Tcp(s) => s.shutdown_link(),
+        }
+    }
+}
+
+/// Where a link is opened: `unix:<path>` or `tcp:<host>:<port>`.
+///
+/// A link is two connections to the same address, control first and media
+/// second: the connecting side opens them in that order and the listening
+/// side accepts them in that order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    Unix(PathBuf),
+    Tcp(String),
+}
+
+impl std::str::FromStr for Address {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        if let Some(path) = s.strip_prefix("unix:") {
+            Ok(Self::Unix(path.into()))
+        } else if let Some(addr) = s.strip_prefix("tcp:") {
+            Ok(Self::Tcp(addr.into()))
+        } else {
+            Err(format!("{s}: expected unix:<path> or tcp:<host>:<port>"))
+        }
+    }
+}
+
+/// A bound link address. A Unix socket path is bound fresh (an existing path
+/// is refused), made owner-only, and unlinked on drop.
+pub enum LinkListener {
+    Unix(UnixListener, PathBuf),
+    Tcp(TcpListener),
+}
+
+impl LinkListener {
+    pub fn bind(address: &Address) -> io::Result<Self> {
+        match address {
+            Address::Unix(path) => {
+                use std::os::unix::fs::PermissionsExt;
+                if path.exists() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{}: path exists", path.display()),
+                    ));
+                }
+                let listener = UnixListener::bind(path)?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                Ok(Self::Unix(listener, path.clone()))
+            }
+            Address::Tcp(addr) => Ok(Self::Tcp(TcpListener::bind(addr)?)),
+        }
+    }
+
+    fn accept_one(&self) -> io::Result<Socket> {
+        match self {
+            Self::Unix(l, _) => Ok(Socket::Unix(l.accept()?.0)),
+            Self::Tcp(l) => {
+                let s = l.accept()?.0;
+                s.set_nodelay(true)?;
+                Ok(Socket::Tcp(s))
+            }
+        }
+    }
+
+    /// Accepts one link: `(control, media)`.
+    pub fn accept(&self) -> io::Result<(Socket, Socket)> {
+        let control = self.accept_one()?;
+        let media = self.accept_one()?;
+        Ok((control, media))
+    }
+}
+
+impl Drop for LinkListener {
+    fn drop(&mut self) {
+        if let Self::Unix(_, path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Opens one link to `address`: `(control, media)`.
+pub fn connect(address: &Address) -> io::Result<(Socket, Socket)> {
+    let one = || -> io::Result<Socket> {
+        match address {
+            Address::Unix(path) => Ok(Socket::Unix(UnixStream::connect(path)?)),
+            Address::Tcp(addr) => {
+                let s = TcpStream::connect(addr)?;
+                s.set_nodelay(true)?;
+                Ok(Socket::Tcp(s))
+            }
+        }
+    };
+    let control = one()?;
+    let media = one()?;
+    Ok((control, media))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_control_then_media_on_one_address() {
+        let dir = std::env::temp_dir().join(format!("jsn-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for address in [Address::Unix(dir.join("l")), "tcp:127.0.0.1:0".parse().unwrap()] {
+            let listener = LinkListener::bind(&address).unwrap();
+            let address = match &listener {
+                LinkListener::Tcp(l) => Address::Tcp(l.local_addr().unwrap().to_string()),
+                LinkListener::Unix(..) => address,
+            };
+            let far = std::thread::spawn(move || listener.accept().unwrap());
+            let (mut control, mut media) = connect(&address).unwrap();
+            let (mut far_control, mut far_media) = far.join().unwrap();
+            control.write_all(b"c").unwrap();
+            media.write_all(b"m").unwrap();
+            let mut buf = [0; 1];
+            far_control.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"c");
+            far_media.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"m");
+        }
+        assert!(!dir.join("l").exists(), "the listener unlinks its socket");
+        assert!("ws://x".parse::<Address>().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_streams_are_links_too() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (b, _) = listener.accept().unwrap();
+        let mut b2 = b.try_clone_link().unwrap();
+        a.write_all(b"hi").unwrap();
+        let mut buf = [0; 2];
+        b2.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hi");
+        b.shutdown_link();
+        assert_eq!(b2.read(&mut buf).unwrap(), 0);
+    }
+}

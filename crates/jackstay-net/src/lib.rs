@@ -6,18 +6,29 @@
 //! by whatever the host forwarded. This crate knows nothing of who opened
 //! those sockets.
 //!
-//! So far it holds the platform-neutral pieces moved from Porthole's
+//! It holds the platform-neutral pieces moved from Porthole's
 //! `jackstay-bridge`: the link framing in [`wire`], clock mapping in
-//! [`clock`] and the input relay in [`input_relay`]. Codecs, the sender and
-//! the receiver arrive in later steps of flotilla-org/jackstay#140.
+//! [`clock`] and the input relay in [`input_relay`]. With the `vp9` feature it
+//! adds VP9 in software (`vp9`) and the sending half for CPU publications
+//! (`sender`). The receiver arrives in a later step of
+//! flotilla-org/jackstay#140.
 
 pub mod clock;
+pub mod convert;
+#[cfg(feature = "vp9")]
+pub mod vp9;
 /// The framing carries the arena's frame descriptor, and the arena is Unix-only.
 #[cfg(unix)]
 pub mod wire;
 
 #[cfg(unix)]
 pub mod input_relay;
+#[cfg(unix)]
+pub mod link;
+#[cfg(all(unix, any(test, feature = "vp9")))]
+mod scope;
+#[cfg(all(unix, feature = "vp9"))]
+pub mod sender;
 
 /// Monotonic nanoseconds on this host, in the clock domain Jackstay's macOS
 /// producers stamp (`mach_absolute_time`, which is also CoreMedia's host clock).

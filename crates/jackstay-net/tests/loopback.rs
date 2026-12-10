@@ -1,0 +1,227 @@
+//! End to end on one host: a synthetic CPU publication, the sender, a pair of
+//! sockets standing in for the link, the receiver, and a viewer attached to
+//! the republished source. Checks frame count, sizes, the source's sequence,
+//! approximate pixel content (VP9 is lossy) and host-time timestamps.
+#![cfg(all(unix, feature = "vp9"))]
+
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use jackstay::{
+    acquisition::{
+        arena::{AcquireOutcome, ArenaConsumer, Cancellation, WaitInterest},
+        socket::CpuSetupClient,
+    },
+    handshake::{self, Selected},
+    input::Mode,
+    local,
+    model::{PixelFormat, host_time_ns},
+};
+use jackstay_graph::{Chroma, Codec};
+use jackstay_net::{
+    receiver::{self, ReceiverConfig, ReceiverReport},
+    sender::{self, SenderConfig, SenderReport},
+};
+use support::{mean_abs_diff, pattern};
+
+mod support;
+
+struct Link {
+    stop: Arc<AtomicBool>,
+    sender: JoinHandle<Result<SenderReport, sender::SenderError>>,
+    receiver: JoinHandle<Result<ReceiverReport, receiver::ReceiverError>>,
+    published: PathBuf,
+}
+
+/// Sender and receiver joined by socket pairs; returns once the receiver has
+/// bound the republished source.
+fn link(endpoint: &local::Endpoint, dir: &Path, sender_config: SenderConfig, mut receiver_config: ReceiverConfig) -> Link {
+    let (media_a, media_b) = UnixStream::pair().unwrap();
+    let (control_a, control_b) = UnixStream::pair().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let source = local::connect(endpoint).unwrap().into_stream();
+    let sender = {
+        let stop = stop.clone();
+        std::thread::spawn(move || sender::run(source, media_a, control_a, sender_config, stop))
+    };
+    receiver_config.publish = dir.join("republished.sock");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let receiver = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            receiver::run(
+                media_b,
+                control_b,
+                receiver_config,
+                stop,
+                Box::new(move |path| ready_tx.send(path.to_path_buf()).unwrap()),
+            )
+        })
+    };
+    let published = ready_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the receiver bound its source");
+    Link {
+        stop,
+        sender,
+        receiver,
+        published,
+    }
+}
+
+/// Attaches to a CPU publication's video track, as any viewer does.
+fn view(path: &Path) -> (CpuSetupClient, ArenaConsumer) {
+    let offered = handshake::connect(UnixStream::connect(path).unwrap()).unwrap();
+    let video = offered.offer().tracks.iter().find(|t| t.kind == handshake::Kind::Video).unwrap().id;
+    let connected = offered
+        .select(
+            &[Selected {
+                id: video,
+                required: true,
+                write: false,
+            }],
+            Mode::Cooperative,
+        )
+        .unwrap();
+    // SAFETY: this test made the connection and is its only user.
+    let mut setup = unsafe { CpuSetupClient::from_stream(connected.media) };
+    let consumer = setup.attach(1).unwrap();
+    (setup, consumer)
+}
+
+struct Seen {
+    frames: u64,
+    worst_diff: f64,
+}
+
+/// Reads `want` frames from the republished source and checks each.
+fn watch(consumer: &mut ArenaConsumer, width: u32, height: u32, want: u64, timeout: Duration) -> Seen {
+    let cancellation = Cancellation::new().unwrap();
+    let mut seen = Seen {
+        frames: 0,
+        worst_diff: 0.0,
+    };
+    let (mut last_cursor, mut last_sequence) = (0, 0);
+    let started = Instant::now();
+    while seen.frames < want {
+        assert!(started.elapsed() < timeout, "only {} frames in {timeout:?}", seen.frames);
+        let before = consumer.events();
+        if let AcquireOutcome::Frame(lease) = consumer.acquire_latest(last_cursor).unwrap() {
+            let d = *lease.descriptor();
+            last_cursor = d.cursor;
+            assert_eq!((d.width, d.height, d.stride), (width, height, width * 4));
+            assert_eq!(d.pixel_format, PixelFormat::Bgra8Unorm as u32);
+            assert!(d.sequence > last_sequence, "the source's sequence is kept, in order");
+            last_sequence = d.sequence;
+            // Same host, so the mapped time is close to now.
+            let now = host_time_ns();
+            assert!(
+                d.timestamp_ns <= now + 50_000_000 && now - d.timestamp_ns < 2_000_000_000,
+                "timestamp {} now {now}",
+                d.timestamp_ns
+            );
+            let diff = mean_abs_diff(lease.bytes(), &pattern(width, height, d.sequence));
+            assert!(diff < 8.0, "sequence {}: mean abs diff {diff}", d.sequence);
+            seen.worst_diff = seen.worst_diff.max(diff);
+            seen.frames += 1;
+            continue;
+        }
+        let _ = consumer
+            .wait(before, WaitInterest::DATA, &cancellation, Some(Duration::from_millis(50)))
+            .unwrap();
+    }
+    seen
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jsn-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn loopback(name: &str, offer_444: bool, chroma: Chroma) {
+    let (width, height) = (640, 360);
+    let (source, endpoint) = support::start(name, width, height);
+    let dir = temp_dir(name);
+    let mut sender_config = SenderConfig::default();
+    sender_config.encoder.offer_444 = offer_444;
+    let link = link(&endpoint, &dir, sender_config, ReceiverConfig::new(PathBuf::new()));
+
+    let (setup, mut consumer) = view(&link.published);
+    let seen = watch(&mut consumer, width, height, 30, Duration::from_secs(30));
+    assert_eq!(seen.frames, 30);
+    drop(consumer);
+    drop(setup);
+
+    link.stop.store(true, Ordering::Relaxed);
+    let sent = link.sender.join().unwrap().unwrap();
+    let received = link.receiver.join().unwrap().unwrap();
+    let decision = received.decision.as_ref().unwrap();
+    assert_eq!((decision.codec, decision.chroma), (Codec::Vp9, chroma));
+    assert_eq!(sent.decision.as_ref().unwrap().chroma, chroma);
+    assert!(received.frames_published >= 30, "{received:?}");
+    assert_eq!(received.decode_errors, 0);
+    assert!(received.clock.is_some(), "a clock pong was answered");
+    assert!(!link.published.exists(), "the receiver unlinks its source");
+    source.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loopback_420() {
+    loopback("loop420", false, Chroma::Subsampled);
+}
+
+#[test]
+fn loopback_444_when_both_ends_offer_it() {
+    loopback("loop444", true, Chroma::Full);
+}
+
+/// Measures a 1280x720 synthetic at 60 frames a second through the link.
+/// Run it optimised: `cargo test -p jackstay-net --features vp9 --release
+/// --test loopback -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn loopback_1280x720_numbers() {
+    let (width, height) = (1280, 720);
+    let (source, endpoint) = support::start("loop720", width, height);
+    let dir = temp_dir("loop720");
+    let link = link(&endpoint, &dir, SenderConfig::default(), ReceiverConfig::new(PathBuf::new()));
+    let (setup, mut consumer) = view(&link.published);
+    let _warmup = watch(&mut consumer, width, height, 10, Duration::from_secs(30));
+    let started = Instant::now();
+    let seen = watch(&mut consumer, width, height, 300, Duration::from_secs(60));
+    let elapsed = started.elapsed();
+    drop(consumer);
+    drop(setup);
+    link.stop.store(true, Ordering::Relaxed);
+    let sent = link.sender.join().unwrap().unwrap();
+    let received = link.receiver.join().unwrap().unwrap();
+    println!(
+        "1280x720: {} frames viewed in {:.2}s = {:.1} fps; sender {} frames, {} bytes, {:.0} bytes/frame, \
+         {} keyframes, {} dropped at sender; receiver {} published, {} skipped; worst mean abs diff {:.2}",
+        seen.frames,
+        elapsed.as_secs_f64(),
+        seen.frames as f64 / elapsed.as_secs_f64(),
+        sent.frames_sent,
+        sent.bytes_sent,
+        sent.bytes_sent as f64 / sent.frames_sent.max(1) as f64,
+        sent.keyframes,
+        sent.frames_dropped_at_sender,
+        received.frames_published,
+        received.frames_skipped,
+        seen.worst_diff,
+    );
+    source.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -31,6 +31,16 @@ With the `vp9` feature (off by default; it needs libvpx and pkg-config):
   jackstay-net-send --source <publication socket> --listen unix:/path/to/link.sock
   ```
 
+- `receiver`: decodes and republishes the stream as a local Jackstay CPU
+  source (v3 track handshake, one video track, BGRA, host time). The source
+  socket is bound when the first codec configuration arrives and unlinked when
+  the link ends. Timestamps are mapped onto the receiving host's clock with
+  the clock pings. The `jackstay-net-recv` binary runs it:
+
+  ```text
+  jackstay-net-recv --publish /path/to/republished.sock --connect unix:/path/to/link.sock
+  ```
+
 A link is two connections to one address (`unix:<path>` or
 `tcp:<host>:<port>`): control first, then media.
 
@@ -40,6 +50,6 @@ tunnel (an SSH-forwarded Unix socket, or WireGuard) rather than plain TCP on
 an open network. Listening on TCP beyond loopback needs a token
 (`--token` or `JACKSTAY_NET_TOKEN`).
 
-The receiver comes in a later step of
+Input over the link comes in a later step of
 [#140](https://github.com/flotilla-org/jackstay/issues/140). Porthole keeps its
 macOS bridge (VideoToolbox HEVC, launchd/XPC) on top of this crate.

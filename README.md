@@ -108,8 +108,10 @@ dylib beside the Swift executable:
 
 ```sh
 cargo build --locked -p jackstay --release
+target_dir="$(cargo metadata --format-version 1 --no-deps |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 mkdir -p build/swift
-cp "${CARGO_TARGET_DIR:-target}/release/libjackstay.dylib" build/swift/
+cp "${target_dir}/release/libjackstay.dylib" build/swift/
 otool -D build/swift/libjackstay.dylib # install name: @rpath/libjackstay.dylib
 swiftc main.swift -I crates/jackstay/include -L build/swift -ljackstay \
   -Xlinker -rpath -Xlinker @executable_path -o build/swift/main

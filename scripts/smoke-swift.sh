@@ -6,7 +6,7 @@ if [[ "$(uname -s)" != Darwin ]]; then
   echo "The Swift smoke requires macOS and the Xcode command line tools" >&2
   exit 1
 fi
-target_dir="$(cargo metadata --format-version 1 --no-deps |
+target_dir="$(cargo metadata --format-version 1 --no-deps --locked |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 cargo build --locked -p jackstay --lib --example swift_writer_export
 swift_smoke_dir="$(mktemp -d)"

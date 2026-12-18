@@ -1,3 +1,5 @@
+> **This repository has moved into the flotilla monorepo, as `jackstay/` in [flotilla-org/flotilla](https://github.com/flotilla-org/flotilla/tree/main/jackstay).** Open pull requests there; pushes here are refused. Issues stay here for now.
+
 # Jackstay
 
 Jackstay moves buffers between local producers and consumers. It provides a
